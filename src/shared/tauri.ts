@@ -31,6 +31,7 @@ export type RoomEvent =
   | { event: "peers_updated"; peers: PeerSummary[] }
   | {
       event: "chat_received";
+      msg_id: string;
       from_peer_id: string;
       display_name: string;
       text: string;

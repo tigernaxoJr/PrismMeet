@@ -140,6 +140,25 @@ pub struct ResourceDescriptor {
     pub allowed_actions: Vec<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatRecord {
+    pub msg_id: String,
+    pub from_peer_id: String,
+    pub display_name: String,
+    pub text: String,
+    pub timestamp_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FileRecord {
+    pub file_id: String,
+    pub from_peer_id: String,
+    pub display_name: String,
+    pub filename: String,
+    pub size_bytes: u64,
+    pub timestamp_ms: u64,
+}
+
 /// Wire messages exchanged over the iroh control stream between Room Master and Guest.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -173,6 +192,8 @@ pub enum WireMessage {
         peers: Vec<PeerSummary>,
     },
     Chat {
+        #[serde(default)]
+        msg_id: String,
         from_peer_id: String,
         display_name: String,
         text: String,
@@ -186,6 +207,15 @@ pub enum WireMessage {
         filename: String,
         size_bytes: u64,
         timestamp_ms: u64,
+    },
+    /// Sent by a guest once it has a local copy of a file so the host can route future downloads to it if the original sharer leaves.
+    FileSeedAvailable {
+        file_id: String,
+    },
+    /// Replays room chat and file history to newly admitted peers.
+    HistorySync {
+        chats: Vec<ChatRecord>,
+        files: Vec<FileRecord>,
     },
     /// WebRTC SDP/ICE signaling relayed through Room Master so each publisher streams directly.
     RtcSignal {

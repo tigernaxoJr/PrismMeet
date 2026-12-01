@@ -1,8 +1,8 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from "vue";
+import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import type { UnlistenFn } from "@tauri-apps/api/event";
 import ResourcePanel from "@/features/resources/ResourcePanel.vue";
-import { useWebRtcMesh } from "@/features/room/useWebRtcMesh";
+import { useWebRtcMesh, type QualityTier } from "@/features/room/useWebRtcMesh";
 import {
   roomApi,
   type PeerSummary,
@@ -49,6 +49,33 @@ const otherAdmittedPeerIds = computed(() =>
   peers.value
     .filter((p) => p.status === "admitted" && p.peer_id !== props.session.peer_id)
     .map((p) => p.peer_id),
+);
+
+const remoteVideoEntries = computed(() =>
+  Object.entries(rtc.remoteStreams.value).filter(([, s]) => s.getVideoTracks().length > 0),
+);
+const remoteAudioOnlyEntries = computed(() =>
+  Object.entries(rtc.remoteStreams.value).filter(
+    ([, s]) => s.getVideoTracks().length === 0 && s.getAudioTracks().length > 0,
+  ),
+);
+
+function peerName(peerId: string) {
+  return peers.value.find((p) => p.peer_id === peerId)?.display_name ?? peerId.slice(0, 8);
+}
+
+function qualityLabel(tier?: QualityTier) {
+  if (tier === "low") return "省頻寬保語音";
+  if (tier === "medium") return "中畫質";
+  return "高畫質";
+}
+
+watch(
+  otherAdmittedPeerIds,
+  (ids) => {
+    void rtc.syncPeers(ids);
+  },
+  { deep: true },
 );
 
 onMounted(async () => {
@@ -160,9 +187,18 @@ function formatBytes(n: number) {
   return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
 }
 
+async function toggleMic() {
+  fileError.value = null;
+  try {
+    await rtc.toggleMic(otherAdmittedPeerIds.value);
+  } catch (err) {
+    fileError.value = `麥克風開啟失敗：${String(err)}`;
+  }
+}
+
 async function toggleScreenShare() {
   if (rtc.localStream.value) {
-    rtc.stopScreenShare();
+    await rtc.stopScreenShare();
     return;
   }
   activeTab.value = "media";
@@ -200,6 +236,14 @@ async function leave() {
           @click="copyTicket"
         >
           {{ copied ? "已複製邀請碼" : ticketChanged ? "複製新邀請碼" : "複製邀請碼" }}
+        </button>
+        <button
+          type="button"
+          class="rounded-lg px-3 py-1.5 text-xs font-medium text-white"
+          :class="rtc.isMicEnabled.value ? 'bg-sky-600 hover:bg-sky-500' : 'border border-slate-700 bg-slate-800 hover:bg-slate-700'"
+          @click="toggleMic"
+        >
+          {{ rtc.isMicEnabled.value ? "關閉麥克風" : "開啟麥克風" }}
         </button>
         <button
           type="button"
@@ -257,9 +301,17 @@ async function leave() {
             :key="p.peer_id"
             class="rounded-lg border border-slate-800 bg-slate-950/70 p-2.5 text-xs"
           >
-            <div class="flex items-center justify-between">
+            <div class="flex items-center justify-between gap-2">
               <span class="font-medium text-white">{{ p.display_name }}</span>
-              <span class="text-[10px] text-slate-400">{{ p.status }}</span>
+              <div class="flex items-center gap-1.5">
+                <span
+                  v-if="rtc.peerQuality.value[p.peer_id]"
+                  class="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-300"
+                >
+                  {{ qualityLabel(rtc.peerQuality.value[p.peer_id]) }}
+                </span>
+                <span class="text-[10px] text-slate-400">{{ p.status }}</span>
+              </div>
             </div>
             <div v-if="isHost && p.role === 'guest'" class="mt-2 flex gap-1.5">
               <button
@@ -305,10 +357,10 @@ async function leave() {
 
         <div v-if="activeTab === 'media'" class="grid flex-1 grid-cols-1 gap-3 overflow-y-auto">
           <div
-            v-if="!rtc.localStream.value && Object.keys(rtc.remoteStreams.value).length === 0"
+            v-if="!rtc.localStream.value && remoteVideoEntries.length === 0"
             class="flex h-full items-center justify-center rounded-xl border border-dashed border-slate-800 text-sm text-slate-500"
           >
-            尚未有螢幕或視訊串流（誰分享螢幕即由誰直傳）
+            尚未有螢幕或視訊串流（誰分享螢幕即由誰直傳，頻寬不足自動降畫質保語音）
           </div>
           <div v-if="rtc.localStream.value" class="relative overflow-hidden rounded-xl bg-black">
             <span class="absolute left-2 top-2 z-10 rounded bg-slate-900/80 px-2 py-0.5 text-[11px] text-emerald-300">
@@ -322,12 +374,32 @@ async function leave() {
               :srcObject="rtc.localStream.value"
             />
           </div>
-          <video
-            v-for="(stream, pid) in rtc.remoteStreams.value"
+          <div
+            v-for="[pid, stream] in remoteVideoEntries"
             :key="pid"
+            class="relative overflow-hidden rounded-xl bg-black"
+          >
+            <span class="absolute left-2 top-2 z-10 rounded bg-slate-900/80 px-2 py-0.5 text-[11px] text-indigo-300">
+              {{ peerName(pid) }}
+            </span>
+            <span
+              v-if="rtc.peerQuality.value[pid]"
+              class="absolute right-2 top-2 z-10 rounded bg-slate-900/80 px-2 py-0.5 text-[10px] text-slate-300"
+            >
+              {{ qualityLabel(rtc.peerQuality.value[pid]) }}
+            </span>
+            <video
+              autoplay
+              playsinline
+              class="w-full"
+              :srcObject="stream"
+            />
+          </div>
+          <!-- Hidden audio elements for peers sharing microphone without screen video -->
+          <audio
+            v-for="[pid, stream] in remoteAudioOnlyEntries"
+            :key="`audio-${pid}`"
             autoplay
-            playsinline
-            class="w-full rounded-xl bg-black"
             :srcObject="stream"
           />
         </div>

@@ -8,7 +8,7 @@ const session = ref<RoomSessionInfo | null>(null);
 </script>
 
 <template>
-  <main class="min-h-screen bg-slate-950 text-slate-100">
+  <main class="min-h-screen">
     <LobbyView v-if="!session" @entered="(info) => (session = info)" />
     <RoomView
       v-else

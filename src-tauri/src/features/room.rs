@@ -3,7 +3,7 @@ use std::sync::Arc;
 use meetp2p_p2p::{RoomEvent, RoomGuest, RoomHost};
 use meetp2p_protocol::{sanitize_filename, PeerRole, WireMessage};
 use serde::Serialize;
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::mpsc;
 
 use crate::{ActiveSession, AppState};
@@ -20,6 +20,41 @@ pub struct RoomSessionInfo {
 fn forward_events(app: AppHandle, mut rx: mpsc::UnboundedReceiver<RoomEvent>) {
     tauri::async_runtime::spawn(async move {
         while let Some(ev) = rx.recv().await {
+            if matches!(ev, RoomEvent::PromotionRequired) {
+                let state = app.state::<AppState>();
+                let promoted = {
+                    let guard = state.session.read().await;
+                    match guard.as_ref() {
+                        Some(ActiveSession::Guest { guest, display_name }) => {
+                            guest.take_promotion_context().await.map(|ctx| (ctx, display_name.clone()))
+                        }
+                        _ => None,
+                    }
+                };
+
+                if let Some((ctx, display_name)) = promoted {
+                    match RoomHost::start_from_failover(ctx, Arc::clone(&state.gateway)).await {
+                        Ok((host, host_rx)) => {
+                            *state.session.write().await = Some(ActiveSession::Host {
+                                host,
+                                display_name,
+                            });
+                            forward_events(app.clone(), host_rx);
+                            break;
+                        }
+                        Err(err) => {
+                            let _ = app.emit(
+                                "meetp2p://room-event",
+                                RoomEvent::Revoked {
+                                    reason: format!("接任房主失敗：{err}"),
+                                },
+                            );
+                            break;
+                        }
+                    }
+                }
+                continue;
+            }
             let _ = app.emit("meetp2p://room-event", ev);
         }
     });
@@ -71,7 +106,7 @@ pub async fn join_room(
     forward_events(app, events_rx);
 
     *state.session.write().await = Some(ActiveSession::Guest {
-        guest: Arc::new(guest),
+        guest,
         display_name: display_name.clone(),
     });
 
@@ -139,6 +174,7 @@ pub async fn send_chat(state: State<'_, AppState>, text: String) -> Result<(), S
                 text,
                 timestamp_ms: 0,
             })
+            .await
             .map_err(|e| e.to_string()),
         None => Err("not in a room".into()),
     }
@@ -193,7 +229,7 @@ pub async fn download_file(
             Ok(true)
         }
         Some(ActiveSession::Guest { guest, .. }) => {
-            guest.download_file(file_id, total_bytes, dest);
+            guest.download_file(file_id, total_bytes, dest).await;
             Ok(true)
         }
         None => Err("not in a room".into()),
@@ -219,6 +255,7 @@ pub async fn send_rtc_signal(
                 to_peer_id,
                 payload,
             })
+            .await
             .map_err(|e| e.to_string()),
         None => Err("not in a room".into()),
     }

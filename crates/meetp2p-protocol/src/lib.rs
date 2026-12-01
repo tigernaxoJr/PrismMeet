@@ -39,6 +39,8 @@ pub struct RoomTicket {
     pub host_endpoint_id: String,
     pub relay_url: Option<String>,
     pub secret: String,
+    #[serde(default)]
+    pub epoch: u64,
 }
 
 impl RoomTicket {
@@ -47,6 +49,15 @@ impl RoomTicket {
         host_endpoint_id: impl Into<String>,
         relay_url: Option<String>,
     ) -> Self {
+        Self::with_epoch(room_name, host_endpoint_id, relay_url, 0)
+    }
+
+    pub fn with_epoch(
+        room_name: impl Into<String>,
+        host_endpoint_id: impl Into<String>,
+        relay_url: Option<String>,
+        epoch: u64,
+    ) -> Self {
         let mut bytes = [0u8; 24];
         rand::rng().fill_bytes(&mut bytes);
         Self {
@@ -54,6 +65,7 @@ impl RoomTicket {
             host_endpoint_id: host_endpoint_id.into(),
             relay_url,
             secret: URL_SAFE_NO_PAD.encode(bytes),
+            epoch,
         }
     }
 
@@ -95,6 +107,21 @@ pub struct PeerSummary {
     pub display_name: String,
     pub role: PeerRole,
     pub status: PeerStatus,
+    #[serde(default)]
+    pub join_seq: u64,
+    #[serde(default)]
+    pub relay_url: Option<String>,
+}
+
+/// Deterministic host failover order: admitted guests sorted by (join_seq, peer_id).
+/// Every peer computes the exact same succession list without consensus round-trips.
+pub fn ordered_successors(peers: &[PeerSummary]) -> Vec<&PeerSummary> {
+    let mut list: Vec<&PeerSummary> = peers
+        .iter()
+        .filter(|p| p.role == PeerRole::Guest && p.status == PeerStatus::Admitted)
+        .collect();
+    list.sort_by(|a, b| a.join_seq.cmp(&b.join_seq).then_with(|| a.peer_id.cmp(&b.peer_id)));
+    list
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -120,12 +147,27 @@ pub enum WireMessage {
     JoinRequest {
         secret: String,
         display_name: String,
+        #[serde(default)]
+        relay_url: Option<String>,
+        /// Set when reconnecting to a newly elected Room Master after failover.
+        #[serde(default)]
+        failover_epoch: Option<u64>,
     },
     JoinDecision {
         admitted: bool,
         reason: Option<String>,
         peers: Vec<PeerSummary>,
         resources: Vec<ResourceDescriptor>,
+        /// Sent on failover admission so surviving guests rotate to the new epoch secret.
+        #[serde(default)]
+        room_secret: Option<String>,
+        #[serde(default)]
+        epoch: u64,
+    },
+    /// Graceful notice before the current Room Master disconnects so guests fail over immediately.
+    HostHandover {
+        next_host_peer_id: String,
+        epoch: u64,
     },
     PeerUpdated {
         peers: Vec<PeerSummary>,
@@ -195,5 +237,49 @@ mod tests {
         assert_eq!(sanitize_filename(r"C:\Users\secret\report.pdf"), "report.pdf");
         assert_eq!(sanitize_filename(".."), "file");
         assert_eq!(sanitize_filename("   "), "file");
+    }
+
+    #[test]
+    fn deterministic_successor_order() {
+        let peers = vec![
+            PeerSummary {
+                peer_id: "host".into(),
+                display_name: "Host".into(),
+                role: PeerRole::Host,
+                status: PeerStatus::Admitted,
+                join_seq: 0,
+                relay_url: None,
+            },
+            PeerSummary {
+                peer_id: "guest-waiting".into(),
+                display_name: "Waiter".into(),
+                role: PeerRole::Guest,
+                status: PeerStatus::WaitingApproval,
+                join_seq: 1,
+                relay_url: None,
+            },
+            PeerSummary {
+                peer_id: "guest-b".into(),
+                display_name: "Bob".into(),
+                role: PeerRole::Guest,
+                status: PeerStatus::Admitted,
+                join_seq: 3,
+                relay_url: None,
+            },
+            PeerSummary {
+                peer_id: "guest-a".into(),
+                display_name: "Alice".into(),
+                role: PeerRole::Guest,
+                status: PeerStatus::Admitted,
+                join_seq: 2,
+                relay_url: Some("https://relay.example".into()),
+            },
+        ];
+
+        let order: Vec<&str> = ordered_successors(&peers)
+            .into_iter()
+            .map(|p| p.peer_id.as_str())
+            .collect();
+        assert_eq!(order, vec!["guest-a", "guest-b"]);
     }
 }

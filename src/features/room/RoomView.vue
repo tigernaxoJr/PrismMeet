@@ -11,10 +11,14 @@ import {
 } from "@/shared/tauri";
 
 const props = defineProps<{ session: RoomSessionInfo }>();
-const emit = defineEmits<{ left: [] }>();
+const emit = defineEmits<{
+  left: [];
+  sessionUpdated: [session: RoomSessionInfo];
+}>();
 
 type ChatItem =
   | { kind: "text"; from: string; text: string }
+  | { kind: "system"; text: string }
   | { kind: "file"; id: string; from: string; filename: string; sizeBytes: number };
 
 interface TransferState {
@@ -34,6 +38,8 @@ const chatInput = ref("");
 const fileError = ref<string | null>(null);
 const activeTab = ref<"media" | "resources">("media");
 const copied = ref(false);
+const ticketChanged = ref(false);
+const hostChangeNotice = ref<string | null>(null);
 
 const rtc = useWebRtcMesh();
 let unlisten: UnlistenFn | null = null;
@@ -84,6 +90,20 @@ onMounted(async () => {
       case "resource_result_received":
         lastResourceResult.value = ev;
         break;
+      case "host_changed": {
+        ticketChanged.value = true;
+        emit("sessionUpdated", {
+          ...props.session,
+          role: ev.is_self_host ? "host" : "guest",
+          ticket: ev.new_ticket,
+        });
+        const notice = ev.is_self_host
+          ? "原房主已離開，您已自動接任新房主。舊邀請碼已失效，請改用新的邀請碼邀請成員。"
+          : `房主已變更為「${ev.new_host_display_name}」，會議已自動接續。原邀請碼已失效，如需邀請新人請向新房主取得新邀請碼。`;
+        hostChangeNotice.value = notice;
+        messages.value.push({ kind: "system", text: notice });
+        break;
+      }
       case "revoked":
         rtc.closeAll();
         emit("left");
@@ -167,10 +187,15 @@ async function leave() {
         <button
           v-if="session.ticket"
           type="button"
-          class="rounded-lg border border-slate-700 px-3 py-1.5 text-xs text-slate-200 hover:bg-slate-800"
+          class="rounded-lg border px-3 py-1.5 text-xs hover:bg-slate-800"
+          :class="
+            ticketChanged
+              ? 'border-amber-500/70 bg-amber-500/10 text-amber-200'
+              : 'border-slate-700 text-slate-200'
+          "
           @click="copyTicket"
         >
-          {{ copied ? "已複製邀請碼" : "複製邀請碼" }}
+          {{ copied ? "已複製邀請碼" : ticketChanged ? "複製新邀請碼" : "複製邀請碼" }}
         </button>
         <button
           type="button"
@@ -189,6 +214,31 @@ async function leave() {
         </button>
       </div>
     </header>
+
+    <!-- Host Failover / Ticket Changed Notice -->
+    <div
+      v-if="hostChangeNotice"
+      class="flex items-center justify-between gap-3 border-b border-amber-500/40 bg-amber-500/15 px-4 py-2 text-xs text-amber-200"
+    >
+      <span>{{ hostChangeNotice }}</span>
+      <div class="flex shrink-0 items-center gap-2">
+        <button
+          v-if="session.ticket"
+          type="button"
+          class="rounded bg-amber-500 px-2.5 py-1 text-[11px] font-medium text-slate-950 hover:bg-amber-400"
+          @click="copyTicket"
+        >
+          {{ copied ? "已複製" : "複製新邀請碼" }}
+        </button>
+        <button
+          type="button"
+          class="rounded border border-amber-400/50 px-2 py-1 text-[11px] text-amber-100 hover:bg-amber-500/20"
+          @click="hostChangeNotice = null"
+        >
+          知道了
+        </button>
+      </div>
+    </div>
 
     <!-- Main 3-Column Layout -->
     <div class="grid flex-1 grid-cols-12 overflow-hidden">
@@ -296,6 +346,9 @@ async function leave() {
             <template v-if="m.kind === 'text'">
               <span class="font-semibold text-indigo-300">{{ m.from }}:</span>
               <span class="ml-1 text-slate-200">{{ m.text }}</span>
+            </template>
+            <template v-else-if="m.kind === 'system'">
+              <span class="text-amber-300">{{ m.text }}</span>
             </template>
             <template v-else>
               <div class="flex items-center justify-between gap-2">

@@ -1,0 +1,19 @@
+# Rust / Cargo
+/target
+**/*.rs.bk
+
+# Node / pnpm / Vite
+/node_modules
+/dist
+.pnpm-store
+
+# Tauri
+/src-tauri/target
+/src-tauri/gen
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.log

@@ -1,0 +1,35 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/meetp2p-protocol",
+    "crates/meetp2p-p2p",
+    "crates/meetp2p-gateway",
+    "crates/meetp2p-capture",
+    "src-tauri",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+meetp2p-protocol = { path = "crates/meetp2p-protocol" }
+meetp2p-p2p = { path = "crates/meetp2p-p2p" }
+meetp2p-gateway = { path = "crates/meetp2p-gateway" }
+meetp2p-capture = { path = "crates/meetp2p-capture" }
+
+base64 = "0.22"
+iroh = "1"
+rand = "0.9"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+rfd = "0.18"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "2", features = [] }
+tauri-build = { version = "2", features = [] }
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tokio-util = "0.7"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

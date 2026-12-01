@@ -1,0 +1,626 @@
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use iroh::endpoint::Connection;
+use iroh::Endpoint;
+use meetp2p_gateway::ResourceGateway;
+use meetp2p_protocol::{
+    sanitize_filename, PeerRole, PeerStatus, PeerSummary, RoomTicket, WireMessage, ALPN,
+    STREAM_KIND_CONTROL, STREAM_KIND_FILE,
+};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::{mpsc, RwLock};
+use tokio_util::sync::CancellationToken;
+
+use crate::{
+    read_file_id, read_frame, receive_to_file, stream_local_file, write_file_id, write_frame,
+    P2pError, RoomEvent,
+};
+
+struct ConnectedGuest {
+    summary: PeerSummary,
+    conn: Connection,
+    outbound: mpsc::UnboundedSender<WireMessage>,
+    cancel: CancellationToken,
+}
+
+#[derive(Clone)]
+enum SharedFileSource {
+    Local(PathBuf),
+    Guest { owner_peer_id: String },
+}
+
+/// Room Master: accepts iroh QUIC guest connections, approves access,
+/// relays WebRTC signaling, streams large files on-demand over multiplexed QUIC streams,
+/// and executes authorized ResourceGateway calls.
+pub struct RoomHost {
+    endpoint: Endpoint,
+    host_peer_id: String,
+    host_display_name: String,
+    ticket: RoomTicket,
+    guests: Arc<RwLock<HashMap<String, ConnectedGuest>>>,
+    shared_files: Arc<RwLock<HashMap<String, SharedFileSource>>>,
+    gateway: Arc<ResourceGateway>,
+    events_tx: mpsc::UnboundedSender<RoomEvent>,
+    shutdown: CancellationToken,
+}
+
+impl RoomHost {
+    pub async fn start(
+        room_name: String,
+        host_display_name: String,
+        gateway: Arc<ResourceGateway>,
+    ) -> Result<(Arc<Self>, mpsc::UnboundedReceiver<RoomEvent>), P2pError> {
+        let endpoint = Endpoint::builder(iroh::endpoint::presets::N0)
+            .alpns(vec![ALPN.to_vec()])
+            .bind()
+            .await
+            .map_err(|e| P2pError::Iroh(e.to_string()))?;
+
+        let host_peer_id = endpoint.id().to_string();
+        let addr = endpoint.addr();
+        let relay_url = addr.relay_urls().next().map(|u| u.to_string());
+        let ticket = RoomTicket::new(room_name, host_peer_id.clone(), relay_url);
+
+        let (events_tx, events_rx) = mpsc::unbounded_channel();
+        let host = Arc::new(Self {
+            endpoint,
+            host_peer_id,
+            host_display_name,
+            ticket,
+            guests: Arc::new(RwLock::new(HashMap::new())),
+            shared_files: Arc::new(RwLock::new(HashMap::new())),
+            gateway,
+            events_tx,
+            shutdown: CancellationToken::new(),
+        });
+
+        let accept_host = Arc::clone(&host);
+        tokio::spawn(async move {
+            accept_host.accept_loop().await;
+        });
+
+        Ok((host, events_rx))
+    }
+
+    pub fn peer_id(&self) -> &str {
+        &self.host_peer_id
+    }
+
+    pub fn ticket(&self) -> &RoomTicket {
+        &self.ticket
+    }
+
+    pub fn encoded_ticket(&self) -> Result<String, P2pError> {
+        Ok(self.ticket.encode()?)
+    }
+
+    pub async fn peers_snapshot(&self) -> Vec<PeerSummary> {
+        let mut list = vec![PeerSummary {
+            peer_id: self.host_peer_id.clone(),
+            display_name: self.host_display_name.clone(),
+            role: PeerRole::Host,
+            status: PeerStatus::Admitted,
+        }];
+        let guests = self.guests.read().await;
+        list.extend(guests.values().map(|g| g.summary.clone()));
+        list
+    }
+
+    pub async fn admit_peer(&self, peer_id: &str) -> Result<(), P2pError> {
+        {
+            let mut guests = self.guests.write().await;
+            let guest = guests
+                .get_mut(peer_id)
+                .ok_or_else(|| P2pError::PeerNotFound(peer_id.to_string()))?;
+            guest.summary.status = PeerStatus::Admitted;
+        }
+        let peers = self.peers_snapshot().await;
+        let resources = self.gateway.policy().granted_descriptors(peer_id);
+        if let Some(guest) = self.guests.read().await.get(peer_id) {
+            let _ = guest.outbound.send(WireMessage::JoinDecision {
+                admitted: true,
+                reason: None,
+                peers: peers.clone(),
+                resources,
+            });
+        }
+        self.broadcast_peers().await;
+        Ok(())
+    }
+
+    pub async fn revoke_peer(&self, peer_id: &str, reason: String) {
+        self.gateway.policy().revoke_peer(peer_id);
+        if let Some(guest) = self.guests.write().await.remove(peer_id) {
+            let _ = guest.outbound.send(WireMessage::Revoked { reason });
+            guest.cancel.cancel();
+            guest.conn.close(0u32.into(), b"revoked");
+        }
+        self.broadcast_peers().await;
+    }
+
+    pub async fn push_resources(&self, peer_id: &str) {
+        let resources = self.gateway.policy().granted_descriptors(peer_id);
+        if let Some(guest) = self.guests.read().await.get(peer_id) {
+            let _ = guest
+                .outbound
+                .send(WireMessage::ResourcesUpdated { resources });
+        }
+    }
+
+    pub async fn broadcast_chat(&self, from_peer_id: String, display_name: String, text: String) {
+        let timestamp_ms = now_ms();
+        let _ = self.events_tx.send(RoomEvent::ChatReceived {
+            from_peer_id: from_peer_id.clone(),
+            display_name: display_name.clone(),
+            text: text.clone(),
+            timestamp_ms,
+        });
+
+        let msg = WireMessage::Chat {
+            from_peer_id,
+            display_name,
+            text,
+            timestamp_ms,
+        };
+        self.broadcast_to_admitted(&msg).await;
+    }
+
+    /// Announce a local file of any size; bytes stay on disk until a peer pulls via QUIC stream.
+    pub async fn announce_local_file(&self, path: PathBuf) -> Result<String, P2pError> {
+        let meta = tokio::fs::metadata(&path).await?;
+        let filename = sanitize_filename(
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("file"),
+        );
+        let timestamp_ms = now_ms();
+        let file_id = format!("file-{timestamp_ms}");
+
+        self.shared_files
+            .write()
+            .await
+            .insert(file_id.clone(), SharedFileSource::Local(path));
+
+        self.broadcast_file_announcement(
+            file_id.clone(),
+            self.host_peer_id.clone(),
+            self.host_display_name.clone(),
+            filename,
+            meta.len(),
+            timestamp_ms,
+        )
+        .await;
+
+        Ok(file_id)
+    }
+
+    /// Download a file announced by a guest directly to disk via a dedicated QUIC stream.
+    pub async fn download_file(
+        self: &Arc<Self>,
+        file_id: String,
+        total_bytes: u64,
+        dest_path: PathBuf,
+    ) -> Result<(), P2pError> {
+        let source = self
+            .shared_files
+            .read()
+            .await
+            .get(&file_id)
+            .cloned()
+            .ok_or_else(|| P2pError::FileNotFound(file_id.clone()))?;
+
+        let events_tx = self.events_tx.clone();
+        match source {
+            SharedFileSource::Local(src_path) => {
+                tokio::fs::copy(&src_path, &dest_path).await?;
+                let _ = events_tx.send(RoomEvent::FileTransferProgress {
+                    file_id,
+                    transferred_bytes: total_bytes,
+                    total_bytes,
+                    saved_path: Some(dest_path.to_string_lossy().into_owned()),
+                    done: true,
+                    error: None,
+                });
+                Ok(())
+            }
+            SharedFileSource::Guest { owner_peer_id } => {
+                let conn = self
+                    .guests
+                    .read()
+                    .await
+                    .get(&owner_peer_id)
+                    .map(|g| g.conn.clone())
+                    .ok_or_else(|| P2pError::PeerNotFound(owner_peer_id))?;
+
+                tokio::spawn(async move {
+                    let res = pull_file_over_conn(&conn, &file_id, total_bytes, &dest_path, &events_tx).await;
+                    if let Err(err) = res {
+                        let _ = events_tx.send(RoomEvent::FileTransferProgress {
+                            file_id,
+                            transferred_bytes: 0,
+                            total_bytes,
+                            saved_path: None,
+                            done: true,
+                            error: Some(err.to_string()),
+                        });
+                    }
+                });
+                Ok(())
+            }
+        }
+    }
+
+    pub async fn relay_signal(
+        &self,
+        from_peer_id: String,
+        to_peer_id: String,
+        payload: serde_json::Value,
+    ) {
+        if to_peer_id == self.host_peer_id {
+            let _ = self.events_tx.send(RoomEvent::RtcSignalReceived {
+                from_peer_id,
+                to_peer_id,
+                payload,
+            });
+            return;
+        }
+        if let Some(target) = self.guests.read().await.get(&to_peer_id) {
+            if target.summary.status == PeerStatus::Admitted {
+                let _ = target.outbound.send(WireMessage::RtcSignal {
+                    from_peer_id,
+                    to_peer_id,
+                    payload,
+                });
+            }
+        }
+    }
+
+    pub async fn close(&self) {
+        self.shutdown.cancel();
+        let peer_ids: Vec<String> = self.guests.read().await.keys().cloned().collect();
+        for id in peer_ids {
+            self.revoke_peer(&id, "host closed room".into()).await;
+        }
+        self.endpoint.close().await;
+    }
+
+    async fn broadcast_file_announcement(
+        &self,
+        file_id: String,
+        from_peer_id: String,
+        display_name: String,
+        filename: String,
+        size_bytes: u64,
+        timestamp_ms: u64,
+    ) {
+        let _ = self.events_tx.send(RoomEvent::FileAnnounced {
+            file_id: file_id.clone(),
+            from_peer_id: from_peer_id.clone(),
+            display_name: display_name.clone(),
+            filename: filename.clone(),
+            size_bytes,
+            timestamp_ms,
+        });
+
+        let msg = WireMessage::FileAnnounced {
+            file_id,
+            from_peer_id,
+            display_name,
+            filename,
+            size_bytes,
+            timestamp_ms,
+        };
+        self.broadcast_to_admitted(&msg).await;
+    }
+
+    async fn broadcast_to_admitted(&self, msg: &WireMessage) {
+        let guests = self.guests.read().await;
+        for g in guests.values() {
+            if g.summary.status == PeerStatus::Admitted {
+                let _ = g.outbound.send(msg.clone());
+            }
+        }
+    }
+
+    async fn broadcast_peers(&self) {
+        let peers = self.peers_snapshot().await;
+        let _ = self.events_tx.send(RoomEvent::PeersUpdated {
+            peers: peers.clone(),
+        });
+        let msg = WireMessage::PeerUpdated { peers };
+        self.broadcast_to_admitted(&msg).await;
+    }
+
+    async fn accept_loop(self: Arc<Self>) {
+        loop {
+            tokio::select! {
+                _ = self.shutdown.cancelled() => break,
+                incoming = self.endpoint.accept() => {
+                    let Some(incoming) = incoming else { break };
+                    let host = Arc::clone(&self);
+                    tokio::spawn(async move {
+                        if let Err(err) = host.handle_incoming(incoming).await {
+                            tracing::warn!("guest connection ended: {err}");
+                        }
+                    });
+                }
+            }
+        }
+    }
+
+    async fn handle_incoming(
+        self: Arc<Self>,
+        incoming: iroh::endpoint::Incoming,
+    ) -> Result<(), P2pError> {
+        let conn = incoming
+            .await
+            .map_err(|e| P2pError::Iroh(e.to_string()))?;
+        let peer_id = conn.remote_id().to_string();
+
+        // First bidirectional stream is always the control stream (0x01).
+        let (mut send, mut recv) = conn
+            .accept_bi()
+            .await
+            .map_err(|e| P2pError::Iroh(e.to_string()))?;
+
+        let kind = recv.read_u8().await?;
+        if kind != STREAM_KIND_CONTROL {
+            return Ok(());
+        }
+
+        let Some(WireMessage::JoinRequest {
+            secret,
+            display_name,
+        }) = read_frame(&mut recv).await?
+        else {
+            return Ok(());
+        };
+
+        if secret != self.ticket.secret {
+            let _ = write_frame(
+                &mut send,
+                &WireMessage::JoinDecision {
+                    admitted: false,
+                    reason: Some("invalid room secret".into()),
+                    peers: Vec::new(),
+                    resources: Vec::new(),
+                },
+            )
+            .await;
+            return Ok(());
+        }
+
+        let (outbound_tx, mut outbound_rx) = mpsc::unbounded_channel();
+        let cancel = CancellationToken::new();
+
+        {
+            let mut guests = self.guests.write().await;
+            guests.insert(
+                peer_id.clone(),
+                ConnectedGuest {
+                    summary: PeerSummary {
+                        peer_id: peer_id.clone(),
+                        display_name: display_name.clone(),
+                        role: PeerRole::Guest,
+                        status: PeerStatus::WaitingApproval,
+                    },
+                    conn: conn.clone(),
+                    outbound: outbound_tx.clone(),
+                    cancel: cancel.clone(),
+                },
+            );
+        }
+        self.broadcast_peers().await;
+
+        // Spawn secondary stream acceptor for on-demand large file downloads (0x02).
+        let file_host = Arc::clone(&self);
+        let file_conn = conn.clone();
+        let file_peer_id = peer_id.clone();
+        let file_cancel = cancel.clone();
+        let file_task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = file_cancel.cancelled() => break,
+                    bi = file_conn.accept_bi() => {
+                        let Ok((fsend, frecv)) = bi else { break };
+                        let h = Arc::clone(&file_host);
+                        let pid = file_peer_id.clone();
+                        tokio::spawn(async move {
+                            let _ = h.handle_file_stream(&pid, fsend, frecv).await;
+                        });
+                    }
+                }
+            }
+        });
+
+        let write_cancel = cancel.clone();
+        let writer_task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = write_cancel.cancelled() => break,
+                    msg = outbound_rx.recv() => {
+                        let Some(msg) = msg else { break };
+                        if write_frame(&mut send, &msg).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+
+        loop {
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                frame = read_frame(&mut recv) => {
+                    let Ok(Some(msg)) = frame else { break };
+                    let admitted = self
+                        .guests
+                        .read()
+                        .await
+                        .get(&peer_id)
+                        .is_some_and(|g| g.summary.status == PeerStatus::Admitted);
+                    if !admitted {
+                        continue;
+                    }
+                    match msg {
+                        WireMessage::Chat { text, .. } => {
+                            self.broadcast_chat(peer_id.clone(), display_name.clone(), text).await;
+                        }
+                        WireMessage::FileAnnounced { file_id, filename, size_bytes, .. } => {
+                            let filename = sanitize_filename(&filename);
+                            let timestamp_ms = now_ms();
+                            self.shared_files.write().await.insert(
+                                file_id.clone(),
+                                SharedFileSource::Guest { owner_peer_id: peer_id.clone() },
+                            );
+                            self.broadcast_file_announcement(
+                                file_id,
+                                peer_id.clone(),
+                                display_name.clone(),
+                                filename,
+                                size_bytes,
+                                timestamp_ms,
+                            ).await;
+                        }
+                        WireMessage::RtcSignal { to_peer_id, payload, .. } => {
+                            self.relay_signal(peer_id.clone(), to_peer_id, payload).await;
+                        }
+                        WireMessage::ResourceInvoke { request_id, resource_id, action, payload } => {
+                            let gateway = Arc::clone(&self.gateway);
+                            let tx = outbound_tx.clone();
+                            let pid = peer_id.clone();
+                            tokio::spawn(async move {
+                                let reply = match gateway.invoke(&pid, &resource_id, &action, payload).await {
+                                    Ok(data) => WireMessage::ResourceResult {
+                                        request_id,
+                                        ok: true,
+                                        data: Some(data),
+                                        error: None,
+                                    },
+                                    Err(err) => WireMessage::ResourceResult {
+                                        request_id,
+                                        ok: false,
+                                        data: None,
+                                        error: Some(err.to_string()),
+                                    },
+                                };
+                                let _ = tx.send(reply);
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        file_task.abort();
+        writer_task.abort();
+        self.gateway.policy().revoke_peer(&peer_id);
+        self.guests.write().await.remove(&peer_id);
+        self.broadcast_peers().await;
+        Ok(())
+    }
+
+    async fn handle_file_stream(
+        &self,
+        requester_peer_id: &str,
+        mut send: iroh::endpoint::SendStream,
+        mut recv: iroh::endpoint::RecvStream,
+    ) -> Result<(), P2pError> {
+        let admitted = self
+            .guests
+            .read()
+            .await
+            .get(requester_peer_id)
+            .is_some_and(|g| g.summary.status == PeerStatus::Admitted);
+        if !admitted {
+            return Ok(());
+        }
+
+        let kind = recv.read_u8().await?;
+        if kind != STREAM_KIND_FILE {
+            return Ok(());
+        }
+
+        let file_id = read_file_id(&mut recv).await?;
+        let source = self.shared_files.read().await.get(&file_id).cloned();
+
+        match source {
+            Some(SharedFileSource::Local(path)) => {
+                stream_local_file(&path, &mut send).await?;
+                let _ = send.finish();
+            }
+            Some(SharedFileSource::Guest { owner_peer_id }) => {
+                // Pipe directly from owning guest's QUIC stream to requester with O(1) RAM.
+                let owner_conn = self
+                    .guests
+                    .read()
+                    .await
+                    .get(&owner_peer_id)
+                    .map(|g| g.conn.clone());
+                if let Some(conn) = owner_conn {
+                    let (mut o_send, mut o_recv) = conn
+                        .open_bi()
+                        .await
+                        .map_err(|e| P2pError::Iroh(e.to_string()))?;
+                    o_send.write_u8(STREAM_KIND_FILE).await?;
+                    write_file_id(&mut o_send, &file_id).await?;
+                    let _ = o_send.finish();
+                    tokio::io::copy(&mut o_recv, &mut send).await?;
+                    let _ = send.finish();
+                }
+            }
+            None => {}
+        }
+        Ok(())
+    }
+}
+
+pub(crate) async fn pull_file_over_conn(
+    conn: &Connection,
+    file_id: &str,
+    total_bytes: u64,
+    dest_path: &PathBuf,
+    events_tx: &mpsc::UnboundedSender<RoomEvent>,
+) -> Result<(), P2pError> {
+    let (mut send, mut recv) = conn
+        .open_bi()
+        .await
+        .map_err(|e| P2pError::Iroh(e.to_string()))?;
+    send.write_u8(STREAM_KIND_FILE).await?;
+    write_file_id(&mut send, file_id).await?;
+    let _ = send.finish();
+
+    let fid = file_id.to_string();
+    let tx = events_tx.clone();
+    let transferred = receive_to_file(&mut recv, dest_path, |bytes| {
+        let _ = tx.send(RoomEvent::FileTransferProgress {
+            file_id: fid.clone(),
+            transferred_bytes: bytes,
+            total_bytes,
+            saved_path: None,
+            done: false,
+            error: None,
+        });
+    })
+    .await?;
+
+    let _ = events_tx.send(RoomEvent::FileTransferProgress {
+        file_id: file_id.to_string(),
+        transferred_bytes: transferred,
+        total_bytes,
+        saved_path: Some(dest_path.to_string_lossy().into_owned()),
+        done: true,
+        error: None,
+    });
+    Ok(())
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}

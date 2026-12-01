@@ -1,0 +1,25 @@
+[package]
+name = "meetp2p-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "meetp2p_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build.workspace = true
+
+[dependencies]
+meetp2p-capture.workspace = true
+meetp2p-gateway.workspace = true
+meetp2p-p2p.workspace = true
+meetp2p-protocol.workspace = true
+rfd.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tauri.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

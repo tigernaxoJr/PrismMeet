@@ -1,0 +1,70 @@
+mod features;
+
+use std::sync::Arc;
+
+use meetp2p_capture::CaptureSession;
+use meetp2p_gateway::{GatewayPolicy, ResourceGateway};
+use meetp2p_p2p::{RoomGuest, RoomHost};
+use tokio::sync::RwLock;
+
+pub enum ActiveSession {
+    Host {
+        host: Arc<RoomHost>,
+        display_name: String,
+    },
+    Guest {
+        guest: Arc<RoomGuest>,
+        display_name: String,
+    },
+}
+
+pub struct AppState {
+    pub session: RwLock<Option<ActiveSession>>,
+    pub gateway: Arc<ResourceGateway>,
+    pub capture: RwLock<Option<CaptureSession>>,
+}
+
+impl Default for AppState {
+    fn default() -> Self {
+        let policy = Arc::new(GatewayPolicy::new());
+        Self {
+            session: RwLock::new(None),
+            gateway: Arc::new(ResourceGateway::new(policy)),
+            capture: RwLock::new(None),
+        }
+    }
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "meetp2p=info".into()),
+        )
+        .init();
+
+    tauri::Builder::default()
+        .manage(AppState::default())
+        .invoke_handler(tauri::generate_handler![
+            features::room::create_room,
+            features::room::join_room,
+            features::room::leave_room,
+            features::room::admit_peer,
+            features::room::revoke_peer,
+            features::room::send_chat,
+            features::room::pick_and_share_file,
+            features::room::download_file,
+            features::room::send_rtc_signal,
+            features::resource::register_resource,
+            features::resource::list_resources,
+            features::resource::grant_resource,
+            features::resource::revoke_resource,
+            features::resource::invoke_resource,
+            features::capture::list_capture_targets,
+            features::capture::start_native_capture,
+            features::capture::stop_native_capture,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running MeetP2P");
+}

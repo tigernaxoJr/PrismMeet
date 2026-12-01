@@ -169,6 +169,7 @@ pub async fn send_chat(state: State<'_, AppState>, text: String) -> Result<(), S
             display_name,
         }) => guest
             .send(WireMessage::Chat {
+                msg_id: String::new(),
                 from_peer_id: guest.peer_id().to_string(),
                 display_name: display_name.clone(),
                 text,

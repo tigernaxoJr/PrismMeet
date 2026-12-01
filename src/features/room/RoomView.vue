@@ -17,7 +17,7 @@ const emit = defineEmits<{
 }>();
 
 type ChatItem =
-  | { kind: "text"; from: string; text: string }
+  | { kind: "text"; id: string; from: string; text: string }
   | { kind: "system"; text: string }
   | { kind: "file"; id: string; from: string; filename: string; sizeBytes: number };
 
@@ -58,16 +58,20 @@ onMounted(async () => {
         peers.value = ev.peers;
         break;
       case "chat_received":
-        messages.value.push({ kind: "text", from: ev.display_name, text: ev.text });
+        if (!ev.msg_id || !messages.value.some((m) => m.kind === "text" && m.id === ev.msg_id)) {
+          messages.value.push({ kind: "text", id: ev.msg_id, from: ev.display_name, text: ev.text });
+        }
         break;
       case "file_announced":
-        messages.value.push({
-          kind: "file",
-          id: ev.file_id,
-          from: ev.display_name,
-          filename: ev.filename,
-          sizeBytes: ev.size_bytes,
-        });
+        if (!messages.value.some((m) => m.kind === "file" && m.id === ev.file_id)) {
+          messages.value.push({
+            kind: "file",
+            id: ev.file_id,
+            from: ev.display_name,
+            filename: ev.filename,
+            sizeBytes: ev.size_bytes,
+          });
+        }
         break;
       case "file_transfer_progress":
         transfers.value = {

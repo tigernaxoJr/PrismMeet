@@ -8,8 +8,8 @@ use iroh::endpoint::Connection;
 use iroh::Endpoint;
 use meetp2p_gateway::ResourceGateway;
 use meetp2p_protocol::{
-    ordered_successors, sanitize_filename, PeerRole, PeerStatus, PeerSummary, RoomTicket,
-    WireMessage, ALPN, STREAM_KIND_CONTROL, STREAM_KIND_FILE,
+    ordered_successors, sanitize_filename, ChatRecord, FileRecord, PeerRole, PeerStatus,
+    PeerSummary, RoomTicket, WireMessage, ALPN, STREAM_KIND_CONTROL, STREAM_KIND_FILE,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{mpsc, RwLock};
@@ -34,11 +34,14 @@ struct ConnectedGuest {
     cancel: CancellationToken,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 enum SharedFileSource {
     Local(PathBuf),
     Guest { owner_peer_id: String },
 }
+
+// ponytail: in-memory ring cap (1000 chats) keeps RAM bounded; persist to SQLite if multi-day rooms are needed.
+const MAX_CHAT_HISTORY: usize = 1000;
 
 /// Room Master: accepts iroh QUIC guest connections, approves access,
 /// relays WebRTC signaling, streams large files on-demand over multiplexed QUIC streams,
@@ -50,9 +53,12 @@ pub struct RoomHost {
     host_relay_url: Option<String>,
     ticket: RoomTicket,
     next_join_seq: AtomicU64,
+    next_msg_seq: AtomicU64,
     failover_auth: Option<FailoverAuth>,
     guests: Arc<RwLock<HashMap<String, ConnectedGuest>>>,
-    shared_files: Arc<RwLock<HashMap<String, SharedFileSource>>>,
+    shared_files: Arc<RwLock<HashMap<String, Vec<SharedFileSource>>>>,
+    chat_history: Arc<RwLock<Vec<ChatRecord>>>,
+    file_history: Arc<RwLock<Vec<FileRecord>>>,
     gateway: Arc<ResourceGateway>,
     events_tx: mpsc::UnboundedSender<RoomEvent>,
     shutdown: CancellationToken,
@@ -77,6 +83,8 @@ impl RoomHost {
             0,
             None,
             HashMap::new(),
+            Vec::new(),
+            Vec::new(),
             gateway,
             false,
         )
@@ -92,7 +100,7 @@ impl RoomHost {
         let shared = ctx
             .local_shared_files
             .into_iter()
-            .map(|(id, path)| (id, SharedFileSource::Local(path)))
+            .map(|(id, path)| (id, vec![SharedFileSource::Local(path)]))
             .collect();
         let auth = FailoverAuth {
             prev_secret: ctx.prev_secret,
@@ -106,6 +114,8 @@ impl RoomHost {
             ctx.next_epoch,
             Some(auth),
             shared,
+            ctx.chat_history,
+            ctx.file_history,
             gateway,
             true,
         )
@@ -119,7 +129,9 @@ impl RoomHost {
         host_display_name: String,
         epoch: u64,
         failover_auth: Option<FailoverAuth>,
-        shared_files: HashMap<String, SharedFileSource>,
+        shared_files: HashMap<String, Vec<SharedFileSource>>,
+        chat_history: Vec<ChatRecord>,
+        file_history: Vec<FileRecord>,
         gateway: Arc<ResourceGateway>,
         emit_host_changed: bool,
     ) -> Result<(Arc<Self>, mpsc::UnboundedReceiver<RoomEvent>), P2pError> {
@@ -137,9 +149,12 @@ impl RoomHost {
             host_relay_url: relay_url,
             ticket,
             next_join_seq: AtomicU64::new(1),
+            next_msg_seq: AtomicU64::new(1),
             failover_auth,
             guests: Arc::new(RwLock::new(HashMap::new())),
             shared_files: Arc::new(RwLock::new(shared_files)),
+            chat_history: Arc::new(RwLock::new(chat_history)),
+            file_history: Arc::new(RwLock::new(file_history)),
             gateway,
             events_tx,
             shutdown: CancellationToken::new(),
@@ -202,6 +217,8 @@ impl RoomHost {
         }
         let peers = self.peers_snapshot().await;
         let resources = self.gateway.policy().granted_descriptors(peer_id);
+        let chats = self.chat_history.read().await.clone();
+        let files = self.file_history.read().await.clone();
         if let Some(guest) = self.guests.read().await.get(peer_id) {
             let _ = guest.outbound.send(WireMessage::JoinDecision {
                 admitted: true,
@@ -211,6 +228,9 @@ impl RoomHost {
                 room_secret: Some(self.ticket.secret.clone()),
                 epoch: self.ticket.epoch,
             });
+            if !chats.is_empty() || !files.is_empty() {
+                let _ = guest.outbound.send(WireMessage::HistorySync { chats, files });
+            }
         }
         self.broadcast_peers().await;
         Ok(())
@@ -218,6 +238,7 @@ impl RoomHost {
 
     pub async fn revoke_peer(&self, peer_id: &str, reason: String) {
         self.gateway.policy().revoke_peer(peer_id);
+        self.remove_peer_file_sources(peer_id).await;
         if let Some(guest) = self.guests.write().await.remove(peer_id) {
             let _ = guest.outbound.send(WireMessage::Revoked { reason });
             guest.cancel.cancel();
@@ -237,7 +258,26 @@ impl RoomHost {
 
     pub async fn broadcast_chat(&self, from_peer_id: String, display_name: String, text: String) {
         let timestamp_ms = now_ms();
+        let seq = self.next_msg_seq.fetch_add(1, Ordering::Relaxed);
+        let msg_id = format!("msg-{timestamp_ms}-{seq}");
+
+        {
+            let mut history = self.chat_history.write().await;
+            history.push(ChatRecord {
+                msg_id: msg_id.clone(),
+                from_peer_id: from_peer_id.clone(),
+                display_name: display_name.clone(),
+                text: text.clone(),
+                timestamp_ms,
+            });
+            if history.len() > MAX_CHAT_HISTORY {
+                let excess = history.len() - MAX_CHAT_HISTORY;
+                history.drain(0..excess);
+            }
+        }
+
         let _ = self.events_tx.send(RoomEvent::ChatReceived {
+            msg_id: msg_id.clone(),
             from_peer_id: from_peer_id.clone(),
             display_name: display_name.clone(),
             text: text.clone(),
@@ -245,6 +285,7 @@ impl RoomHost {
         });
 
         let msg = WireMessage::Chat {
+            msg_id,
             from_peer_id,
             display_name,
             text,
@@ -262,12 +303,11 @@ impl RoomHost {
                 .unwrap_or("file"),
         );
         let timestamp_ms = now_ms();
-        let file_id = format!("file-{timestamp_ms}");
+        let seq = self.next_msg_seq.fetch_add(1, Ordering::Relaxed);
+        let file_id = format!("file-{timestamp_ms}-{seq}");
 
-        self.shared_files
-            .write()
-            .await
-            .insert(file_id.clone(), SharedFileSource::Local(path));
+        self.add_file_source(&file_id, SharedFileSource::Local(path))
+            .await;
 
         self.broadcast_file_announcement(
             file_id.clone(),
@@ -282,7 +322,8 @@ impl RoomHost {
         Ok(file_id)
     }
 
-    /// Download a file announced by a guest directly to disk via a dedicated QUIC stream.
+    /// Download an announced file directly to disk via a dedicated QUIC stream.
+    /// Automatically falls back to any surviving peer that has already downloaded a copy.
     pub async fn download_file(
         self: &Arc<Self>,
         file_id: String,
@@ -290,11 +331,8 @@ impl RoomHost {
         dest_path: PathBuf,
     ) -> Result<(), P2pError> {
         let source = self
-            .shared_files
-            .read()
+            .pick_available_source(&file_id)
             .await
-            .get(&file_id)
-            .cloned()
             .ok_or_else(|| P2pError::FileNotFound(file_id.clone()))?;
 
         let events_tx = self.events_tx.clone();
@@ -320,17 +358,27 @@ impl RoomHost {
                     .map(|g| g.conn.clone())
                     .ok_or_else(|| P2pError::PeerNotFound(owner_peer_id))?;
 
+                let host = Arc::clone(self);
                 tokio::spawn(async move {
-                    let res = pull_file_over_conn(&conn, &file_id, total_bytes, &dest_path, &events_tx).await;
-                    if let Err(err) = res {
-                        let _ = events_tx.send(RoomEvent::FileTransferProgress {
-                            file_id,
-                            transferred_bytes: 0,
-                            total_bytes,
-                            saved_path: None,
-                            done: true,
-                            error: Some(err.to_string()),
-                        });
+                    let res =
+                        pull_file_over_conn(&conn, &file_id, total_bytes, &dest_path, &events_tx)
+                            .await;
+                    match res {
+                        Ok(()) => {
+                            // Host now has a local copy and can seed it if the original peer leaves.
+                            host.add_file_source(&file_id, SharedFileSource::Local(dest_path))
+                                .await;
+                        }
+                        Err(err) => {
+                            let _ = events_tx.send(RoomEvent::FileTransferProgress {
+                                file_id,
+                                transferred_bytes: 0,
+                                total_bytes,
+                                saved_path: None,
+                                done: true,
+                                error: Some(err.to_string()),
+                            });
+                        }
                     }
                 });
                 Ok(())
@@ -386,6 +434,36 @@ impl RoomHost {
         self.endpoint.close().await;
     }
 
+    async fn add_file_source(&self, file_id: &str, source: SharedFileSource) {
+        let mut files = self.shared_files.write().await;
+        let entry = files.entry(file_id.to_string()).or_default();
+        if !entry.contains(&source) {
+            entry.push(source);
+        }
+    }
+
+    async fn remove_peer_file_sources(&self, peer_id: &str) {
+        let mut files = self.shared_files.write().await;
+        for sources in files.values_mut() {
+            sources.retain(|s| match s {
+                SharedFileSource::Local(_) => true,
+                SharedFileSource::Guest { owner_peer_id } => owner_peer_id != peer_id,
+            });
+        }
+    }
+
+    async fn pick_available_source(&self, file_id: &str) -> Option<SharedFileSource> {
+        let sources = self.shared_files.read().await.get(file_id)?.clone();
+        if let Some(local) = sources.iter().find(|s| matches!(s, SharedFileSource::Local(_))) {
+            return Some(local.clone());
+        }
+        let guests = self.guests.read().await;
+        sources.into_iter().find(|s| match s {
+            SharedFileSource::Guest { owner_peer_id } => guests.contains_key(owner_peer_id),
+            SharedFileSource::Local(_) => true,
+        })
+    }
+
     async fn broadcast_file_announcement(
         &self,
         file_id: String,
@@ -395,6 +473,20 @@ impl RoomHost {
         size_bytes: u64,
         timestamp_ms: u64,
     ) {
+        {
+            let mut history = self.file_history.write().await;
+            if !history.iter().any(|f| f.file_id == file_id) {
+                history.push(FileRecord {
+                    file_id: file_id.clone(),
+                    from_peer_id: from_peer_id.clone(),
+                    display_name: display_name.clone(),
+                    filename: filename.clone(),
+                    size_bytes,
+                    timestamp_ms,
+                });
+            }
+        }
+
         let _ = self.events_tx.send(RoomEvent::FileAnnounced {
             file_id: file_id.clone(),
             from_peer_id: from_peer_id.clone(),
@@ -604,10 +696,11 @@ impl RoomHost {
                         WireMessage::FileAnnounced { file_id, filename, size_bytes, .. } => {
                             let filename = sanitize_filename(&filename);
                             let timestamp_ms = now_ms();
-                            self.shared_files.write().await.insert(
-                                file_id.clone(),
+                            self.add_file_source(
+                                &file_id,
                                 SharedFileSource::Guest { owner_peer_id: peer_id.clone() },
-                            );
+                            )
+                            .await;
                             self.broadcast_file_announcement(
                                 file_id,
                                 peer_id.clone(),
@@ -616,6 +709,13 @@ impl RoomHost {
                                 size_bytes,
                                 timestamp_ms,
                             ).await;
+                        }
+                        WireMessage::FileSeedAvailable { file_id } => {
+                            self.add_file_source(
+                                &file_id,
+                                SharedFileSource::Guest { owner_peer_id: peer_id.clone() },
+                            )
+                            .await;
                         }
                         WireMessage::RtcSignal { to_peer_id, payload, .. } => {
                             self.relay_signal(peer_id.clone(), to_peer_id, payload).await;
@@ -651,6 +751,7 @@ impl RoomHost {
         file_task.abort();
         writer_task.abort();
         self.gateway.policy().revoke_peer(&peer_id);
+        self.remove_peer_file_sources(&peer_id).await;
         self.guests.write().await.remove(&peer_id);
         self.broadcast_peers().await;
         Ok(())
@@ -678,7 +779,7 @@ impl RoomHost {
         }
 
         let file_id = read_file_id(&mut recv).await?;
-        let source = self.shared_files.read().await.get(&file_id).cloned();
+        let source = self.pick_available_source(&file_id).await;
 
         match source {
             Some(SharedFileSource::Local(path)) => {

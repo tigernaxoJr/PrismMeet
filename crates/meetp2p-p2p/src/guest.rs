@@ -7,8 +7,8 @@ use std::time::Duration;
 use iroh::endpoint::{Connection, RecvStream};
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayUrl};
 use meetp2p_protocol::{
-    ordered_successors, sanitize_filename, PeerRole, PeerStatus, PeerSummary, RoomTicket,
-    WireMessage, ALPN, STREAM_KIND_CONTROL, STREAM_KIND_FILE,
+    ordered_successors, sanitize_filename, ChatRecord, FileRecord, PeerRole, PeerStatus,
+    PeerSummary, RoomTicket, WireMessage, ALPN, STREAM_KIND_CONTROL, STREAM_KIND_FILE,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{mpsc, RwLock};
@@ -26,6 +26,8 @@ pub struct PromotionContext {
     pub prev_secret: String,
     pub admitted_peer_ids: HashSet<String>,
     pub local_shared_files: HashMap<String, PathBuf>,
+    pub chat_history: Vec<ChatRecord>,
+    pub file_history: Vec<FileRecord>,
 }
 
 struct GuestLink {
@@ -57,6 +59,8 @@ pub struct RoomGuest {
     display_name: String,
     link: Arc<RwLock<GuestLink>>,
     shared_files: Arc<RwLock<HashMap<String, PathBuf>>>,
+    chat_history: Arc<RwLock<Vec<ChatRecord>>>,
+    file_history: Arc<RwLock<Vec<FileRecord>>>,
     failover: Arc<RwLock<FailoverState>>,
     promotion_ctx: Arc<RwLock<Option<PromotionContext>>>,
     events_tx: mpsc::UnboundedSender<RoomEvent>,
@@ -108,6 +112,8 @@ impl RoomGuest {
             display_name,
             link: Arc::new(RwLock::new(link)),
             shared_files,
+            chat_history: Arc::new(RwLock::new(Vec::new())),
+            file_history: Arc::new(RwLock::new(Vec::new())),
             failover,
             promotion_ctx: Arc::new(RwLock::new(None)),
             events_tx,
@@ -163,21 +169,32 @@ impl RoomGuest {
     }
 
     /// Pull an announced file directly to disk via a dedicated QUIC stream with progress events.
+    /// Once downloaded, registers the local copy as a backup seed with the Room Master.
     pub async fn download_file(&self, file_id: String, total_bytes: u64, dest_path: PathBuf) {
         let conn = self.link.read().await.conn.clone();
         let events_tx = self.events_tx.clone();
+        let shared_files = Arc::clone(&self.shared_files);
+        let link = Arc::clone(&self.link);
         tokio::spawn(async move {
-            if let Err(err) =
-                pull_file_over_conn(&conn, &file_id, total_bytes, &dest_path, &events_tx).await
-            {
-                let _ = events_tx.send(RoomEvent::FileTransferProgress {
-                    file_id,
-                    transferred_bytes: 0,
-                    total_bytes,
-                    saved_path: None,
-                    done: true,
-                    error: Some(err.to_string()),
-                });
+            match pull_file_over_conn(&conn, &file_id, total_bytes, &dest_path, &events_tx).await {
+                Ok(()) => {
+                    shared_files.write().await.insert(file_id.clone(), dest_path);
+                    let _ = link
+                        .read()
+                        .await
+                        .outbound
+                        .send(WireMessage::FileSeedAvailable { file_id });
+                }
+                Err(err) => {
+                    let _ = events_tx.send(RoomEvent::FileTransferProgress {
+                        file_id,
+                        transferred_bytes: 0,
+                        total_bytes,
+                        saved_path: None,
+                        done: true,
+                        error: Some(err.to_string()),
+                    });
+                }
             }
         });
     }
@@ -262,13 +279,21 @@ impl RoomGuest {
                         WireMessage::HostHandover { epoch, .. } => {
                             return LoopExit::Failover { handover_epoch: Some(epoch) };
                         }
-                        WireMessage::Chat { from_peer_id, display_name, text, timestamp_ms } => {
-                            let _ = self.events_tx.send(RoomEvent::ChatReceived {
+                        WireMessage::Chat {
+                            msg_id,
+                            from_peer_id,
+                            display_name,
+                            text,
+                            timestamp_ms,
+                        } => {
+                            self.record_and_emit_chat(ChatRecord {
+                                msg_id,
                                 from_peer_id,
                                 display_name,
                                 text,
                                 timestamp_ms,
-                            });
+                            })
+                            .await;
                         }
                         WireMessage::FileAnnounced {
                             file_id,
@@ -278,14 +303,23 @@ impl RoomGuest {
                             size_bytes,
                             timestamp_ms,
                         } => {
-                            let _ = self.events_tx.send(RoomEvent::FileAnnounced {
+                            self.record_and_emit_file(FileRecord {
                                 file_id,
                                 from_peer_id,
                                 display_name,
                                 filename,
                                 size_bytes,
                                 timestamp_ms,
-                            });
+                            })
+                            .await;
+                        }
+                        WireMessage::HistorySync { chats, files } => {
+                            for chat in chats {
+                                self.record_and_emit_chat(chat).await;
+                            }
+                            for file in files {
+                                self.record_and_emit_file(file).await;
+                            }
                         }
                         WireMessage::RtcSignal { from_peer_id, to_peer_id, payload } => {
                             let _ = self.events_tx.send(RoomEvent::RtcSignalReceived {
@@ -368,6 +402,8 @@ impl RoomGuest {
 
             if candidate.peer_id == self.peer_id {
                 let local_shared_files = self.shared_files.read().await.clone();
+                let chat_history = self.chat_history.read().await.clone();
+                let file_history = self.file_history.read().await.clone();
                 *self.promotion_ctx.write().await = Some(PromotionContext {
                     endpoint: self.endpoint.clone(),
                     room_name,
@@ -376,6 +412,8 @@ impl RoomGuest {
                     prev_secret,
                     admitted_peer_ids,
                     local_shared_files,
+                    chat_history,
+                    file_history,
                 });
                 let _ = self.events_tx.send(RoomEvent::ResourcesUpdated {
                     resources: Vec::new(),
@@ -425,6 +463,10 @@ impl RoomGuest {
                     ..
                 }))) = decision
                 {
+                    let seed_ids: Vec<String> = self.shared_files.read().await.keys().cloned().collect();
+                    for file_id in seed_ids {
+                        let _ = new_link.outbound.send(WireMessage::FileSeedAvailable { file_id });
+                    }
                     *self.link.write().await = new_link;
                     {
                         let mut st = self.failover.write().await;
@@ -455,6 +497,37 @@ impl RoomGuest {
             reason: "房主已離線且無法連線至接手成員".into(),
         });
         None
+    }
+
+    async fn record_and_emit_chat(&self, record: ChatRecord) {
+        let mut history = self.chat_history.write().await;
+        if !record.msg_id.is_empty() && history.iter().any(|c| c.msg_id == record.msg_id) {
+            return;
+        }
+        history.push(record.clone());
+        let _ = self.events_tx.send(RoomEvent::ChatReceived {
+            msg_id: record.msg_id,
+            from_peer_id: record.from_peer_id,
+            display_name: record.display_name,
+            text: record.text,
+            timestamp_ms: record.timestamp_ms,
+        });
+    }
+
+    async fn record_and_emit_file(&self, record: FileRecord) {
+        let mut history = self.file_history.write().await;
+        if history.iter().any(|f| f.file_id == record.file_id) {
+            return;
+        }
+        history.push(record.clone());
+        let _ = self.events_tx.send(RoomEvent::FileAnnounced {
+            file_id: record.file_id,
+            from_peer_id: record.from_peer_id,
+            display_name: record.display_name,
+            filename: record.filename,
+            size_bytes: record.size_bytes,
+            timestamp_ms: record.timestamp_ms,
+        });
     }
 }
 

@@ -40,6 +40,7 @@ pub enum RoomEvent {
         peers: Vec<PeerSummary>,
     },
     ChatReceived {
+        msg_id: String,
         from_peer_id: String,
         display_name: String,
         text: String,
@@ -374,6 +375,7 @@ mod tests {
         // 3) Bob sends a chat message -> promoted Host Alice receives it!
         guest_b
             .send(WireMessage::Chat {
+                msg_id: String::new(),
                 from_peer_id: bob_id.clone(),
                 display_name: "Bob".into(),
                 text: "still talking after host left!".into(),
@@ -397,5 +399,178 @@ mod tests {
 
         guest_b.close().await;
         new_host.close().await;
+    }
+
+    #[tokio::test]
+    async fn history_sync_and_peer_seeding_survive_departure() {
+        use std::sync::Arc;
+        use std::time::Duration;
+        use meetp2p_gateway::{GatewayPolicy, ResourceGateway};
+        use tokio::time::timeout;
+
+        let dir = std::env::temp_dir().join("meetp2p_seeding_test");
+        let _ = tokio::fs::create_dir_all(&dir).await;
+        let orig_file = dir.join("spec.bin");
+        let alice_copy = dir.join("alice_spec.bin");
+        let charlie_copy = dir.join("charlie_spec.bin");
+        let payload = vec![0x5Au8; 200_000];
+        tokio::fs::write(&orig_file, &payload).await.expect("write orig");
+
+        let gw1 = Arc::new(ResourceGateway::new(Arc::new(GatewayPolicy::new())));
+        let (host, _host_rx) = RoomHost::start("Seed Room".into(), "Host".into(), gw1)
+            .await
+            .expect("start host");
+        let old_ticket = host.encoded_ticket().expect("old ticket");
+
+        // Host chats and shares a file BEFORE Alice downloads and BEFORE Charlie even joins
+        host.broadcast_chat(host.peer_id().to_string(), "Host".into(), "hello before charlie".into())
+            .await;
+        let file_id = host
+            .announce_local_file(orig_file.clone())
+            .await
+            .expect("announce file");
+
+        // Alice joins, gets admitted, receives history, and downloads the file (becoming a backup seed)
+        let (alice, _, mut rx_a) = RoomGuest::join(&old_ticket, "Alice".into())
+            .await
+            .expect("alice join");
+        let alice_id = alice.peer_id().to_string();
+
+        timeout(Duration::from_secs(10), async {
+            loop {
+                if host.peers_snapshot().await.iter().any(|p| p.peer_id == alice_id) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("host saw alice");
+        host.admit_peer(&alice_id).await.expect("admit alice");
+
+        // Wait until Alice receives both synced chat and file announcement
+        timeout(Duration::from_secs(10), async {
+            let mut got_chat = false;
+            let mut got_file = false;
+            while let Some(ev) = rx_a.recv().await {
+                match ev {
+                    RoomEvent::ChatReceived { text, .. } if text == "hello before charlie" => {
+                        got_chat = true;
+                    }
+                    RoomEvent::FileAnnounced { file_id: fid, .. } if fid == file_id => {
+                        got_file = true;
+                    }
+                    _ => {}
+                }
+                if got_chat && got_file {
+                    return;
+                }
+            }
+            panic!("alice channel closed before receiving history");
+        })
+        .await
+        .expect("alice received history");
+
+        alice
+            .download_file(file_id.clone(), payload.len() as u64, alice_copy.clone())
+            .await;
+
+        timeout(Duration::from_secs(10), async {
+            while let Some(ev) = rx_a.recv().await {
+                if let RoomEvent::FileTransferProgress { done: true, error: None, .. } = ev {
+                    return;
+                }
+            }
+            panic!("alice download failed");
+        })
+        .await
+        .expect("alice finished download");
+        assert_eq!(tokio::fs::read(&alice_copy).await.expect("read alice copy"), payload);
+
+        // Original Host leaves completely!
+        host.close().await;
+
+        // Alice promotes to new Host carrying over chat_history, file_history, and her downloaded copy
+        timeout(Duration::from_secs(10), async {
+            while let Some(ev) = rx_a.recv().await {
+                if matches!(ev, RoomEvent::PromotionRequired) {
+                    return;
+                }
+            }
+            panic!("alice did not get PromotionRequired");
+        })
+        .await
+        .expect("alice promoted");
+
+        let ctx = alice.take_promotion_context().await.expect("promo ctx");
+        let gw2 = Arc::new(ResourceGateway::new(Arc::new(GatewayPolicy::new())));
+        let (new_host, _new_host_rx) = RoomHost::start_from_failover(ctx, gw2)
+            .await
+            .expect("start promoted host");
+        let new_ticket = new_host.encoded_ticket().expect("new ticket");
+
+        // Latecomer Charlie joins AFTER original host is gone
+        let (charlie, _, mut rx_c) = RoomGuest::join(&new_ticket, "Charlie".into())
+            .await
+            .expect("charlie join");
+        let charlie_id = charlie.peer_id().to_string();
+
+        timeout(Duration::from_secs(10), async {
+            loop {
+                if new_host.peers_snapshot().await.iter().any(|p| p.peer_id == charlie_id) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("new host saw charlie");
+        new_host.admit_peer(&charlie_id).await.expect("admit charlie");
+
+        // Charlie must receive the original host's chat AND file announcement via HistorySync
+        timeout(Duration::from_secs(10), async {
+            let mut got_chat = false;
+            let mut got_file = false;
+            while let Some(ev) = rx_c.recv().await {
+                match ev {
+                    RoomEvent::ChatReceived { display_name, text, .. }
+                        if display_name == "Host" && text == "hello before charlie" =>
+                    {
+                        got_chat = true;
+                    }
+                    RoomEvent::FileAnnounced { file_id: fid, .. } if fid == file_id => {
+                        got_file = true;
+                    }
+                    _ => {}
+                }
+                if got_chat && got_file {
+                    return;
+                }
+            }
+            panic!("charlie did not receive synced history");
+        })
+        .await
+        .expect("charlie received synced history");
+
+        // Charlie downloads the original host's file from Alice's backup seed!
+        charlie
+            .download_file(file_id.clone(), payload.len() as u64, charlie_copy.clone())
+            .await;
+
+        timeout(Duration::from_secs(10), async {
+            while let Some(ev) = rx_c.recv().await {
+                if let RoomEvent::FileTransferProgress { done: true, error: None, .. } = ev {
+                    return;
+                }
+            }
+            panic!("charlie download failed");
+        })
+        .await
+        .expect("charlie finished download");
+        assert_eq!(tokio::fs::read(&charlie_copy).await.expect("read charlie copy"), payload);
+
+        charlie.close().await;
+        new_host.close().await;
+        let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 }

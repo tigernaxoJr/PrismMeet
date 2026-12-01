@@ -2,7 +2,7 @@ mod features;
 
 use std::sync::Arc;
 
-use meetp2p_capture::CaptureSession;
+use meetp2p_capture::{CaptureSession, SystemAudioCapture};
 use meetp2p_gateway::{GatewayPolicy, ResourceGateway};
 use meetp2p_p2p::{RoomGuest, RoomHost};
 use tokio::sync::RwLock;
@@ -22,6 +22,7 @@ pub struct AppState {
     pub session: RwLock<Option<ActiveSession>>,
     pub gateway: Arc<ResourceGateway>,
     pub capture: RwLock<Option<CaptureSession>>,
+    pub system_audio: std::sync::Mutex<Option<SystemAudioCapture>>,
 }
 
 impl Default for AppState {
@@ -31,6 +32,7 @@ impl Default for AppState {
             session: RwLock::new(None),
             gateway: Arc::new(ResourceGateway::new(policy)),
             capture: RwLock::new(None),
+            system_audio: std::sync::Mutex::new(None),
         }
     }
 }
@@ -64,6 +66,9 @@ pub fn run() {
             features::capture::list_capture_targets,
             features::capture::start_native_capture,
             features::capture::stop_native_capture,
+            features::capture::system_audio_status,
+            features::capture::start_system_audio,
+            features::capture::stop_system_audio,
         ])
         .run(tauri::generate_context!())
         .expect("error while running MeetP2P");

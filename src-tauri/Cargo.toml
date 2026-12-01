@@ -8,6 +8,10 @@ license.workspace = true
 name = "meetp2p_desktop_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
+[features]
+# Linux: capture screen-share audio through PipeWire (needs libpipewire-0.3-dev + clang).
+pipewire = ["meetp2p-capture/pipewire"]
+
 [build-dependencies]
 tauri-build.workspace = true
 

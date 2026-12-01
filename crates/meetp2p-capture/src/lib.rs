@@ -1,5 +1,10 @@
 #[cfg(target_os = "windows")]
+mod audio_windows;
+#[cfg(target_os = "windows")]
 mod platform_windows;
+pub mod system_audio;
+
+pub use system_audio::{SystemAudioCapture, SystemAudioSupport, start_system_audio, system_audio_support};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;

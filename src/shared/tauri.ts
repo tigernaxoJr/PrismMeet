@@ -1,4 +1,4 @@
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
 export type PeerRole = "host" | "guest";
@@ -158,4 +158,27 @@ export const captureApi = {
   start: (selection: CaptureSelection) =>
     invoke<void>("start_native_capture", { selection }),
   stop: () => invoke<void>("stop_native_capture"),
+};
+
+export interface SystemAudioSupport {
+  supported: boolean;
+  /** Capture leaves out this app's own playback, so remote voices are not echoed back. */
+  excludes_self: boolean;
+  backend: string;
+  sample_rate: number;
+  channels: number;
+  reason: string | null;
+}
+
+/** Raw PCM chunk (ArrayBuffer of interleaved f32 LE) or an end notice. */
+export type SystemAudioMessage = ArrayBuffer | Uint8Array | number[] | { ended: string };
+
+export const systemAudioApi = {
+  status: () => invoke<SystemAudioSupport>("system_audio_status"),
+  start: (onMessage: (msg: SystemAudioMessage) => void) => {
+    const onAudio = new Channel<SystemAudioMessage>();
+    onAudio.onmessage = onMessage;
+    return invoke<SystemAudioSupport>("start_system_audio", { onAudio });
+  },
+  stop: () => invoke<void>("stop_system_audio"),
 };

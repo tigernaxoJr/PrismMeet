@@ -117,6 +117,7 @@ pub async fn invoke_resource(
                 action,
                 payload,
             })
+            .await
             .map_err(|e| e.to_string()),
         Some(ActiveSession::Host { .. }) => {
             Err("host can access local resources directly".into())

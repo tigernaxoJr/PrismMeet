@@ -68,7 +68,15 @@ export type RoomEvent =
       data: unknown;
       error: string | null;
     }
-  | { event: "revoked"; reason: string };
+  | { event: "revoked"; reason: string }
+  | {
+      event: "host_changed";
+      new_host_peer_id: string;
+      new_host_display_name: string;
+      epoch: number;
+      is_self_host: boolean;
+      new_ticket: string | null;
+    };
 
 export const roomApi = {
   createRoom: (roomName: string, displayName: string) =>

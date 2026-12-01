@@ -1,22 +1,31 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use iroh::endpoint::Connection;
 use iroh::Endpoint;
 use meetp2p_gateway::ResourceGateway;
 use meetp2p_protocol::{
-    sanitize_filename, PeerRole, PeerStatus, PeerSummary, RoomTicket, WireMessage, ALPN,
-    STREAM_KIND_CONTROL, STREAM_KIND_FILE,
+    ordered_successors, sanitize_filename, PeerRole, PeerStatus, PeerSummary, RoomTicket,
+    WireMessage, ALPN, STREAM_KIND_CONTROL, STREAM_KIND_FILE,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{mpsc, RwLock};
 use tokio_util::sync::CancellationToken;
 
+use crate::guest::PromotionContext;
 use crate::{
     read_file_id, read_frame, receive_to_file, stream_local_file, write_file_id, write_frame,
     P2pError, RoomEvent,
 };
+
+struct FailoverAuth {
+    prev_secret: String,
+    admitted_peer_ids: HashSet<String>,
+    epoch: u64,
+}
 
 struct ConnectedGuest {
     summary: PeerSummary,
@@ -38,7 +47,10 @@ pub struct RoomHost {
     endpoint: Endpoint,
     host_peer_id: String,
     host_display_name: String,
+    host_relay_url: Option<String>,
     ticket: RoomTicket,
+    next_join_seq: AtomicU64,
+    failover_auth: Option<FailoverAuth>,
     guests: Arc<RwLock<HashMap<String, ConnectedGuest>>>,
     shared_files: Arc<RwLock<HashMap<String, SharedFileSource>>>,
     gateway: Arc<ResourceGateway>,
@@ -58,19 +70,76 @@ impl RoomHost {
             .await
             .map_err(|e| P2pError::Iroh(e.to_string()))?;
 
+        Self::start_with_endpoint(
+            endpoint,
+            room_name,
+            host_display_name,
+            0,
+            None,
+            HashMap::new(),
+            gateway,
+            false,
+        )
+        .await
+    }
+
+    /// Promote a surviving guest into the new Room Master, reusing its iroh EndpointId
+    /// and issuing a brand-new ticket secret (invalidating the previous host's ticket).
+    pub async fn start_from_failover(
+        ctx: PromotionContext,
+        gateway: Arc<ResourceGateway>,
+    ) -> Result<(Arc<Self>, mpsc::UnboundedReceiver<RoomEvent>), P2pError> {
+        let shared = ctx
+            .local_shared_files
+            .into_iter()
+            .map(|(id, path)| (id, SharedFileSource::Local(path)))
+            .collect();
+        let auth = FailoverAuth {
+            prev_secret: ctx.prev_secret,
+            admitted_peer_ids: ctx.admitted_peer_ids,
+            epoch: ctx.next_epoch,
+        };
+        Self::start_with_endpoint(
+            ctx.endpoint,
+            ctx.room_name,
+            ctx.display_name,
+            ctx.next_epoch,
+            Some(auth),
+            shared,
+            gateway,
+            true,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn start_with_endpoint(
+        endpoint: Endpoint,
+        room_name: String,
+        host_display_name: String,
+        epoch: u64,
+        failover_auth: Option<FailoverAuth>,
+        shared_files: HashMap<String, SharedFileSource>,
+        gateway: Arc<ResourceGateway>,
+        emit_host_changed: bool,
+    ) -> Result<(Arc<Self>, mpsc::UnboundedReceiver<RoomEvent>), P2pError> {
         let host_peer_id = endpoint.id().to_string();
         let addr = endpoint.addr();
         let relay_url = addr.relay_urls().next().map(|u| u.to_string());
-        let ticket = RoomTicket::new(room_name, host_peer_id.clone(), relay_url);
+        let ticket = RoomTicket::with_epoch(room_name, host_peer_id.clone(), relay_url.clone(), epoch);
+        let encoded_ticket = ticket.encode()?;
 
         let (events_tx, events_rx) = mpsc::unbounded_channel();
         let host = Arc::new(Self {
             endpoint,
-            host_peer_id,
-            host_display_name,
+            host_peer_id: host_peer_id.clone(),
+            host_display_name: host_display_name.clone(),
+            host_relay_url: relay_url,
             ticket,
+            next_join_seq: AtomicU64::new(1),
+            failover_auth,
             guests: Arc::new(RwLock::new(HashMap::new())),
-            shared_files: Arc::new(RwLock::new(HashMap::new())),
+            shared_files: Arc::new(RwLock::new(shared_files)),
             gateway,
             events_tx,
             shutdown: CancellationToken::new(),
@@ -80,6 +149,19 @@ impl RoomHost {
         tokio::spawn(async move {
             accept_host.accept_loop().await;
         });
+
+        let _ = host.events_tx.send(RoomEvent::PeersUpdated {
+            peers: host.peers_snapshot().await,
+        });
+        if emit_host_changed {
+            let _ = host.events_tx.send(RoomEvent::HostChanged {
+                new_host_peer_id: host_peer_id,
+                new_host_display_name: host_display_name,
+                epoch,
+                is_self_host: true,
+                new_ticket: Some(encoded_ticket),
+            });
+        }
 
         Ok((host, events_rx))
     }
@@ -102,6 +184,8 @@ impl RoomHost {
             display_name: self.host_display_name.clone(),
             role: PeerRole::Host,
             status: PeerStatus::Admitted,
+            join_seq: 0,
+            relay_url: self.host_relay_url.clone(),
         }];
         let guests = self.guests.read().await;
         list.extend(guests.values().map(|g| g.summary.clone()));
@@ -124,6 +208,8 @@ impl RoomHost {
                 reason: None,
                 peers: peers.clone(),
                 resources,
+                room_secret: Some(self.ticket.secret.clone()),
+                epoch: self.ticket.epoch,
             });
         }
         self.broadcast_peers().await;
@@ -279,9 +365,23 @@ impl RoomHost {
 
     pub async fn close(&self) {
         self.shutdown.cancel();
-        let peer_ids: Vec<String> = self.guests.read().await.keys().cloned().collect();
-        for id in peer_ids {
-            self.revoke_peer(&id, "host closed room".into()).await;
+
+        // If admitted guests remain, gracefully hand over Room Master role instead of revoking them.
+        let snapshot = self.peers_snapshot().await;
+        if let Some(next_host) = ordered_successors(&snapshot).first() {
+            let handover = WireMessage::HostHandover {
+                next_host_peer_id: next_host.peer_id.clone(),
+                epoch: self.ticket.epoch + 1,
+            };
+            self.broadcast_to_admitted(&handover).await;
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+
+        let guests: Vec<ConnectedGuest> = self.guests.write().await.drain().map(|(_, g)| g).collect();
+        for g in guests {
+            self.gateway.policy().revoke_peer(&g.summary.peer_id);
+            g.cancel.cancel();
+            g.conn.close(0u32.into(), b"host_left");
         }
         self.endpoint.close().await;
     }
@@ -373,12 +473,23 @@ impl RoomHost {
         let Some(WireMessage::JoinRequest {
             secret,
             display_name,
+            relay_url,
+            failover_epoch,
         }) = read_frame(&mut recv).await?
         else {
             return Ok(());
         };
 
-        if secret != self.ticket.secret {
+        let is_failover_rejoin = match (&self.failover_auth, failover_epoch) {
+            (Some(auth), Some(ep)) => {
+                ep == auth.epoch
+                    && secret == auth.prev_secret
+                    && auth.admitted_peer_ids.contains(&peer_id)
+            }
+            _ => false,
+        };
+
+        if !is_failover_rejoin && (failover_epoch.is_some() || secret != self.ticket.secret) {
             let _ = write_frame(
                 &mut send,
                 &WireMessage::JoinDecision {
@@ -386,6 +497,8 @@ impl RoomHost {
                     reason: Some("invalid room secret".into()),
                     peers: Vec::new(),
                     resources: Vec::new(),
+                    room_secret: None,
+                    epoch: self.ticket.epoch,
                 },
             )
             .await;
@@ -394,6 +507,12 @@ impl RoomHost {
 
         let (outbound_tx, mut outbound_rx) = mpsc::unbounded_channel();
         let cancel = CancellationToken::new();
+        let join_seq = self.next_join_seq.fetch_add(1, Ordering::Relaxed);
+        let initial_status = if is_failover_rejoin {
+            PeerStatus::Admitted
+        } else {
+            PeerStatus::WaitingApproval
+        };
 
         {
             let mut guests = self.guests.write().await;
@@ -404,13 +523,27 @@ impl RoomHost {
                         peer_id: peer_id.clone(),
                         display_name: display_name.clone(),
                         role: PeerRole::Guest,
-                        status: PeerStatus::WaitingApproval,
+                        status: initial_status,
+                        join_seq,
+                        relay_url,
                     },
                     conn: conn.clone(),
                     outbound: outbound_tx.clone(),
                     cancel: cancel.clone(),
                 },
             );
+        }
+        if is_failover_rejoin {
+            let peers = self.peers_snapshot().await;
+            let resources = self.gateway.policy().granted_descriptors(&peer_id);
+            let _ = outbound_tx.send(WireMessage::JoinDecision {
+                admitted: true,
+                reason: None,
+                peers,
+                resources,
+                room_secret: Some(self.ticket.secret.clone()),
+                epoch: self.ticket.epoch,
+            });
         }
         self.broadcast_peers().await;
 

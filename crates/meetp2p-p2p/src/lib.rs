@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-pub use guest::RoomGuest;
+pub use guest::{PromotionContext, RoomGuest};
 pub use host::RoomHost;
 
 const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
@@ -78,6 +78,16 @@ pub enum RoomEvent {
     Revoked {
         reason: String,
     },
+    /// Emitted when Room Master ownership moves to a surviving peer; old tickets are invalidated.
+    HostChanged {
+        new_host_peer_id: String,
+        new_host_display_name: String,
+        epoch: u64,
+        is_self_host: bool,
+        new_ticket: Option<String>,
+    },
+    /// Internal signal for the desktop layer to promote the local RoomGuest into RoomHost.
+    PromotionRequired,
 }
 
 pub(crate) async fn write_frame<W: AsyncWrite + Unpin>(
@@ -219,5 +229,173 @@ mod tests {
         assert_eq!(tokio::fs::read(&dst).await.expect("read dst"), data);
 
         let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn host_failover_promotes_first_guest_and_continues_chat() {
+        use std::sync::Arc;
+        use std::time::Duration;
+        use meetp2p_gateway::{GatewayPolicy, ResourceGateway};
+        use tokio::time::timeout;
+
+        let gw1 = Arc::new(ResourceGateway::new(Arc::new(GatewayPolicy::new())));
+        let (host, _host_rx) = RoomHost::start("Failover Room".into(), "Host".into(), gw1)
+            .await
+            .expect("start host");
+        let old_ticket = host.encoded_ticket().expect("encode old ticket");
+        let old_secret = host.ticket().secret.clone();
+
+        // Guest A (Alice) joins first -> join_seq = 1
+        let (guest_a, _, mut rx_a) = RoomGuest::join(&old_ticket, "Alice".into())
+            .await
+            .expect("alice join");
+        let alice_id = guest_a.peer_id().to_string();
+
+        // Wait until host sees Alice, then admit Alice
+        timeout(Duration::from_secs(10), async {
+            loop {
+                if host.peers_snapshot().await.iter().any(|p| p.peer_id == alice_id) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("host saw alice");
+        host.admit_peer(&alice_id).await.expect("admit alice");
+
+        // Guest B (Bob) joins second -> join_seq = 2
+        let (guest_b, _, mut rx_b) = RoomGuest::join(&old_ticket, "Bob".into())
+            .await
+            .expect("bob join");
+        let bob_id = guest_b.peer_id().to_string();
+
+        timeout(Duration::from_secs(10), async {
+            loop {
+                if host.peers_snapshot().await.iter().any(|p| p.peer_id == bob_id) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("host saw bob");
+        host.admit_peer(&bob_id).await.expect("admit bob");
+
+        // Wait until both Alice and Bob have received PeersUpdated containing all 3 peers
+        async fn wait_for_peer_count(rx: &mut tokio::sync::mpsc::UnboundedReceiver<RoomEvent>, count: usize) {
+            timeout(Duration::from_secs(10), async {
+                while let Some(ev) = rx.recv().await {
+                    if let RoomEvent::PeersUpdated { peers } = ev {
+                        if peers.len() == count {
+                            return;
+                        }
+                    }
+                }
+                panic!("channel closed before seeing {count} peers");
+            })
+            .await
+            .expect("timeout waiting for peers");
+        }
+        wait_for_peer_count(&mut rx_a, 3).await;
+        wait_for_peer_count(&mut rx_b, 3).await;
+
+        // Original Host leaves -> triggers graceful failover
+        host.close().await;
+
+        // 1) Alice must receive PromotionRequired and become the new Room Master
+        timeout(Duration::from_secs(10), async {
+            while let Some(ev) = rx_a.recv().await {
+                if matches!(ev, RoomEvent::PromotionRequired) {
+                    return;
+                }
+            }
+            panic!("alice did not receive PromotionRequired");
+        })
+        .await
+        .expect("timeout waiting for alice PromotionRequired");
+
+        let promo_ctx = guest_a
+            .take_promotion_context()
+            .await
+            .expect("alice promotion context");
+        let gw2 = Arc::new(ResourceGateway::new(Arc::new(GatewayPolicy::new())));
+        let (new_host, mut new_host_rx) = RoomHost::start_from_failover(promo_ctx, gw2)
+            .await
+            .expect("start promoted host");
+
+        // Verify Alice receives HostChanged with a brand-new ticket
+        let new_ticket = timeout(Duration::from_secs(5), async {
+            while let Some(ev) = new_host_rx.recv().await {
+                if let RoomEvent::HostChanged {
+                    is_self_host,
+                    new_ticket,
+                    epoch,
+                    ..
+                } = ev
+                {
+                    assert!(is_self_host);
+                    assert_eq!(epoch, 1);
+                    return new_ticket.expect("new ticket for promoted host");
+                }
+            }
+            panic!("new host did not emit HostChanged");
+        })
+        .await
+        .expect("timeout waiting for new host HostChanged");
+
+        assert_ne!(new_ticket, old_ticket, "new ticket must differ from old ticket");
+        assert_ne!(new_host.ticket().secret, old_secret, "new secret must rotate");
+
+        // 2) Bob must automatically reconnect to Alice and receive HostChanged
+        timeout(Duration::from_secs(15), async {
+            while let Some(ev) = rx_b.recv().await {
+                if let RoomEvent::HostChanged {
+                    new_host_peer_id,
+                    new_host_display_name,
+                    epoch,
+                    is_self_host,
+                    new_ticket,
+                } = ev
+                {
+                    assert_eq!(new_host_peer_id, alice_id);
+                    assert_eq!(new_host_display_name, "Alice");
+                    assert_eq!(epoch, 1);
+                    assert!(!is_self_host);
+                    assert!(new_ticket.is_none());
+                    return;
+                }
+            }
+            panic!("bob did not receive HostChanged");
+        })
+        .await
+        .expect("timeout waiting for bob HostChanged");
+
+        // 3) Bob sends a chat message -> promoted Host Alice receives it!
+        guest_b
+            .send(WireMessage::Chat {
+                from_peer_id: bob_id.clone(),
+                display_name: "Bob".into(),
+                text: "still talking after host left!".into(),
+                timestamp_ms: 0,
+            })
+            .await
+            .expect("bob send chat");
+
+        timeout(Duration::from_secs(5), async {
+            while let Some(ev) = new_host_rx.recv().await {
+                if let RoomEvent::ChatReceived { display_name, text, .. } = ev {
+                    assert_eq!(display_name, "Bob");
+                    assert_eq!(text, "still talking after host left!");
+                    return;
+                }
+            }
+            panic!("promoted host did not receive bob's chat");
+        })
+        .await
+        .expect("timeout waiting for chat on promoted host");
+
+        guest_b.close().await;
+        new_host.close().await;
     }
 }

@@ -1,0 +1,2405 @@
+# 企業私有網路安全協作平台 — 產品架構設計書
+
+> Private Collaboration Platform
+>
+> 版本：V2.0
+> 文件狀態：架構設計草案（待 PoC 驗證）
+> 核心技術：WireGuard / Tailscale / Headscale / WebRTC / Zero Trust
+
+---
+
+## 1. 產品定位與核心目標
+
+### 1.1 產品願景
+
+打造一套融合即時視訊會議、螢幕分享、企業私有網路存取、
+內部服務整合與零信任授權的跨平台桌面協作平台。
+
+透過將 WireGuard Overlay Network 深度嵌入應用程式，
+讓企業員工、外部合作夥伴、顧問及臨時訪客，
+無須自行安裝 VPN、設定虛擬網卡或理解企業網路架構，
+即可在受控授權下安全使用指定的企業內部服務。
+
+本產品不是傳統 VPN 客戶端，也不僅是一套視訊會議軟體，
+而是一個具備網路安全邊界的企業數位協作入口。
+
+### 1.2 核心價值主張
+
+- 無須安裝獨立 VPN 客戶端。
+- 終端使用者無須自行設定企業網路。
+- 以 Userspace Networking 為基礎，正常使用不要求管理員權限。
+- 企業內部業務服務無須直接暴露於公網。
+- 支援低延遲語音、視訊及全螢幕分享。
+- 支援臨時訪客與外部合作夥伴。
+- 以工作階段及資源為單位進行授權。
+- 支援企業私有化部署與自備網路控制平面。
+- 支援完全自有的媒體轉發與網路中繼基礎設施。
+- 提供完整的存取管理、權限撤銷與稽核機制。
+
+### 1.3 產品核心理念
+
+傳統 VPN：
+
+    先取得網路存取能力，再由各服務判斷權限。
+
+本平台：
+
+    先確認使用者身分與授權，
+    再建立限定用途的加密連線，
+    最後只提供被授權的應用服務。
+
+核心原則：
+
+> 允許使用者使用指定資源，而不是讓使用者進入整個企業內網。
+
+### 1.4 目標使用場景
+
+| 場景 | 應用方式 |
+|---|---|
+| 企業遠端會議 | 安全語音、視訊、螢幕分享 |
+| 跨企業合作 | 臨時訪客加入受控協作空間 |
+| 遠端技術支援 | 授權查看指定系統與操作畫面 |
+| 醫療機構協作 | 內部系統展示、跨院協作與遠端討論 |
+| 企業知識管理 | 存取經授權的私有知識庫 |
+| 私有 AI 服務 | 使用企業內部 LLM、RAG 與 AI Agent |
+| 文件協作 | 查看或操作指定內部文件 |
+| 專案協作 | 整合企業內部專案管理平台 |
+
+---
+
+## 2. 核心設計原則
+
+### 2.1 Embedded Overlay Networking
+
+將 Tailscale 的 Userspace 網路協定棧嵌入應用程式，
+由應用程式自行建立加密 Overlay Network 連線。
+
+不在使用者作業系統建立通用 VPN 路由，
+不接管系統預設網路，也不開放任意內網存取。
+
+### 2.2 Zero Trust Resource Access
+
+所有資源存取必須經過：
+
+1. 使用者身分驗證。
+2. 工作階段有效性驗證。
+3. Overlay 網路身分驗證。
+4. 資源級權限檢查。
+5. 操作級權限檢查。
+6. 即時撤銷狀態檢查。
+
+網路連線成立不代表取得企業資源使用權。
+
+### 2.3 Dual Control Plane
+
+同時支援：
+
+- 模式 A：自架 Headscale。
+- 模式 B：客戶自備 Tailscale 官方 Tailnet。
+
+兩種模式共用一致的業務邏輯與網路提供者抽象介面，
+並透過能力偵測處理不同控制平面的功能差異。
+
+### 2.4 Application-Level Isolation
+
+訪客只允許存取指定的應用服務入口。
+
+預設禁止：
+
+- 訪客之間直接互連。
+- 任意內網 IP 或網段存取。
+- 任意 TCP / UDP Port Forwarding。
+- 企業內網掃描。
+- 通用 SOCKS / HTTP CONNECT Proxy。
+- Subnet Router 路由存取。
+- Exit Node 網路轉送。
+- 未經授權的跨租戶資源存取。
+
+### 2.5 Private-by-Design
+
+在私有化部署模式下：
+
+- 控制平面由企業持有。
+- 媒體伺服器由企業持有。
+- 內網服務連接器由企業持有。
+- 網路中繼可由企業持有。
+- 資源授權政策由企業管理。
+- 稽核紀錄由企業保存。
+
+不強制使用第三方雲端媒體服務。
+
+### 2.6 Separation of Planes
+
+將系統明確拆分為：
+
+- 身分與授權平面。
+- 網路控制平面。
+- 即時媒體平面。
+- 企業資源存取平面。
+- 稽核與維運平面。
+
+避免任一服務遭入侵時，直接取得全部企業網路權限。
+
+---
+
+## 3. 系統整體架構
+
+```mermaid
+flowchart TB
+
+    subgraph CLIENT["終端使用者"]
+        EMP["企業員工"]
+        GUEST["外部訪客"]
+        APP["Desktop Collaboration App"]
+        NET["Embedded Network Engine / tsnet"]
+        MEDIA["Native Media Engine"]
+
+        EMP --> APP
+        GUEST --> APP
+        APP --> NET
+        APP --> MEDIA
+        MEDIA --> NET
+    end
+
+    subgraph CONTROL["控制與管理平面"]
+        BOOT["HTTPS Bootstrap API"]
+        IAM["Identity & Access Management"]
+        SESSION["Session Manager"]
+        POLICY["Policy Engine"]
+        PROVIDER["NetworkProvider"]
+        HEAD["Headscale"]
+        TAIL["BYO Tailscale"]
+        AUDIT["Audit Service"]
+
+        BOOT --> IAM
+        IAM --> SESSION
+        SESSION --> POLICY
+        SESSION --> PROVIDER
+        PROVIDER --> HEAD
+        PROVIDER --> TAIL
+        SESSION --> AUDIT
+    end
+
+    subgraph OVERLAY["企業專屬協作 Overlay Network"]
+        WG["WireGuard Direct / Encrypted Relay"]
+        SFU["LiveKit SFU"]
+        GATEWAY["Resource Gateway"]
+        COLLAB["Collaboration API"]
+
+        WG --> SFU
+        WG --> GATEWAY
+        WG --> COLLAB
+    end
+
+    subgraph PRIVATE["企業私有網路"]
+        CONNECTOR["Enterprise Connector"]
+        KB["內部知識庫"]
+        AI["Private LLM / RAG"]
+        DOC["文件管理系統"]
+        ERP["ERP / HIS / CRM"]
+        API["Internal API"]
+
+        CONNECTOR --> KB
+        CONNECTOR --> AI
+        CONNECTOR --> DOC
+        CONNECTOR --> ERP
+        CONNECTOR --> API
+    end
+
+    APP -->|"身分驗證及工作階段建立"| BOOT
+    NET -->|"節點註冊"| PROVIDER
+    NET <-->|"加密連線"| WG
+    CONNECTOR -->|"Outbound mTLS Channel"| GATEWAY
+    POLICY --> GATEWAY
+    SESSION --> SFU
+    GATEWAY --> AUDIT
+    SFU --> AUDIT
+```
+
+> 上述為目標邏輯架構。
+> Embedded Media Engine 與 tsnet 的傳輸整合必須通過 PoC，
+> 才能確認 LiveKit SDK、ICE 與跨平台媒體功能的最終實作方式。
+
+---
+
+## 4. 系統核心模組
+
+| 模組 | 主要職責 |
+|---|---|
+| Desktop App | 使用者介面與協作工作空間 |
+| Embedded Network Engine | Overlay 連線、節點管理、網路診斷 |
+| Identity Service | 員工 SSO、訪客驗證、身分管理 |
+| Session Manager | 工作階段建立、更新、撤銷 |
+| NetworkProvider | Headscale / Tailscale 抽象管理 |
+| Policy Engine | 資源與操作級授權判斷 |
+| Media Engine | 音視訊擷取、編碼、解碼與播放 |
+| LiveKit SFU | 多方即時媒體轉發 |
+| Collaboration API | 房間、訊息、協作狀態管理 |
+| Resource Gateway | 受控內部服務存取入口 |
+| Enterprise Connector | 企業內網資源代理與安全連接 |
+| Audit Service | 安全事件及操作紀錄 |
+| Admin Console | 租戶、資源、政策與系統管理 |
+| Relay Infrastructure | WireGuard 加密封包中繼 |
+
+---
+
+## 5. 雙模式網路控制平面
+
+### 5.1 模式 A：Self-Hosted Headscale
+
+#### 適用場景
+
+- 醫療機構。
+- 政府與公營單位。
+- 高度重視資料主權的企業。
+- 私有化部署。
+- 不允許依賴第三方網路控制服務的環境。
+
+#### 部署元件
+
+- Headscale Server。
+- SQLite WAL 或受支援的 PostgreSQL。
+- Caddy HTTPS Reverse Proxy。
+- Private DERP Server。
+- Network Management API。
+- Policy Management Service。
+
+#### 部署拓撲
+
+```text
+Internet / Enterprise Network
+              |
+          HTTPS 443
+              |
+        Caddy / TLS
+              |
+      +-------+--------+
+      |                |
+Bootstrap API      Headscale
+      |                |
+Session Manager    Node Registry
+      |                |
+Policy Engine      DERP Relay
+```
+
+#### 控制端點要求
+
+跨網際網路使用時，尚未加入 Overlay 的客戶端必須能夠存取：
+
+- Bootstrap API。
+- Headscale Control Endpoint。
+- 必要的網路中繼端點。
+
+因此，自架模式需要可達的 HTTPS 控制入口，
+例如企業 DMZ、具公網可達性的伺服器，
+或企業核准的私有連線環境。
+
+完全封閉且無外部可達路徑的內網，
+無法直接接受任意網際網路訪客。
+
+不得將 Cloudflare Tunnel 視為 Headscale 的標準反向代理方案，
+除非所選版本及控制協定相容性已經過實際驗證。
+
+#### 動態授權流程
+
+1. Session Manager 驗證訪客的邀請資格。
+2. Policy Engine 確認工作階段允許的網路角色。
+3. NetworkProvider 呼叫 Headscale API。
+4. 建立單次使用、短效、Ephemeral 的 PreAuthKey。
+5. 客戶端使用 tsnet 註冊臨時節點。
+6. 透過 Overlay 內的挑戰驗證確認節點身分。
+7. Session Manager 將節點身分與工作階段綁定。
+8. 開放工作階段授權的應用服務。
+
+AuthKey 有效期限依 Headscale 版本及設定能力決定。
+
+---
+
+### 5.2 模式 B：Bring Your Own Tailscale
+
+#### 適用場景
+
+- 已使用 Tailscale 的企業。
+- 具有獨立 IT 或資安團隊的組織。
+- 要求自行管理 Tailnet 與網路政策的客戶。
+
+#### 企業管理設定
+
+企業管理員提供：
+
+- Tailnet Identifier。
+- OAuth Client ID。
+- OAuth Client Secret。
+- 專屬應用程式 Tags。
+- Device Approval Policy。
+- Relay Policy。
+
+OAuth 憑證只能儲存於伺服器端的 Secret Store，
+不得下發至桌面客戶端。
+
+#### 動態授權流程
+
+1. Session Manager 驗證使用者。
+2. NetworkProvider 取得 OAuth Access Token。
+3. 呼叫 Tailscale API 建立單次 Ephemeral AuthKey。
+4. AuthKey 限定於預先核准的應用程式 Tag。
+5. 客戶端透過 tsnet 加入指定 Tailnet。
+6. 驗證實際節點身分並綁定工作階段。
+7. 依照平台權限開放指定資源。
+
+#### 安全限制
+
+優先使用專屬協作 Tailnet，
+不建議直接將外部訪客加入企業核心業務 Tailnet。
+
+若客戶要求共用既有 Tailnet，必須先完成：
+
+- 完整 ACL / Grants 政策檢查。
+- 既有廣泛放行規則檢查。
+- Subnet Router 存取檢查。
+- Exit Node 存取檢查。
+- Device Approval 相容性檢查。
+- Tailnet Lock 相容性檢查。
+- OAuth Scope 與 Tag 權限檢查。
+
+既有政策無法證明符合隔離要求時，
+系統必須拒絕啟用外部訪客模式。
+
+平台不得擅自覆蓋企業原有網路政策。
+
+另須確認官方方案對 Tagged Devices、
+Ephemeral Nodes 及 API 使用的商業條款與容量限制。
+
+---
+
+### 5.3 NetworkProvider 抽象介面
+
+```typescript
+type NetworkMode =
+  | 'headscale'
+  | 'tailscale_official';
+
+interface ProviderCapabilities {
+  ephemeralNodes: boolean;
+  singleUseAuthKeys: boolean;
+  deviceApproval: boolean;
+  nodeRevocation: boolean;
+  customRelayMap: boolean;
+  policyValidation: boolean;
+  tailnetLock: boolean;
+}
+
+interface NetworkConfig {
+  mode: NetworkMode;
+  tenantId: string;
+  controlUrl?: string;
+  tailnetId?: string;
+  authKey: string;
+  nodeName: string;
+  expiresAt: string;
+}
+
+interface NetworkProvider {
+  validateConfig(): Promise<ValidationResult>;
+
+  getCapabilities(): Promise<ProviderCapabilities>;
+
+  issueJoinCredential(
+    session: CollaborationSession
+  ): Promise<NetworkConfig>;
+
+  getNodeStatus(
+    nodeId: string
+  ): Promise<NodeStatus>;
+
+  revokeNode(
+    nodeId: string
+  ): Promise<void>;
+
+  validateIsolation(): Promise<PolicyCheck>;
+
+  getHealth(): Promise<NetworkHealth>;
+}
+```
+
+不得假設 Headscale 與 Tailscale 的 API、
+政策語法及生命週期行為完全一致。
+
+應透過 ProviderCapabilities 進行能力協商，
+並固定經過相容性測試的元件版本。
+
+---
+
+## 6. 使用者身分與工作階段管理
+
+### 6.1 身分驗證方式
+
+#### 企業員工
+
+- OpenID Connect。
+- SAML SSO。
+- Microsoft Entra ID。
+- 企業既有 Identity Provider。
+- 多因素驗證。
+
+#### 外部訪客
+
+- 單次邀請連結。
+- Email OTP。
+- 邀請密碼。
+- 主持人核准。
+- 高敏感資源的額外身分驗證。
+
+訪客不需要自行註冊 Tailscale 帳號，
+但仍須完成符合企業政策的應用層身分驗證。
+
+匿名或低保證身分的訪客，
+不得直接取得高敏感企業資料的存取權限。
+
+### 6.2 Collaboration Session
+
+所有權限均以工作階段為中心。
+
+```typescript
+interface CollaborationSession {
+  sessionId: string;
+  tenantId: string;
+  userId: string;
+  roomId?: string;
+
+  identityType:
+    | 'employee'
+    | 'guest'
+    | 'service';
+
+  identityAssurance:
+    | 'invitation'
+    | 'verified_email'
+    | 'enterprise_sso'
+    | 'mfa';
+
+  role:
+    | 'admin'
+    | 'host'
+    | 'participant'
+    | 'observer';
+
+  networkNodeId?: string;
+
+  permissions: ResourcePermission[];
+
+  issuedAt: string;
+  expiresAt: string;
+
+  status:
+    | 'pending'
+    | 'active'
+    | 'revoked'
+    | 'expired';
+}
+
+interface ResourcePermission {
+  resourceId: string;
+  actions: string[];
+  expiresAt?: string;
+}
+```
+
+### 6.3 憑證分層
+
+| 憑證 | 用途 |
+|---|---|
+| Invite Token | 驗證邀請資格 |
+| Bootstrap Token | 建立指定工作階段 |
+| Network AuthKey | 註冊 Overlay 節點 |
+| Node Key | Overlay 網路身分 |
+| Session Token | 應用程式工作階段 |
+| Room Token | 會議房間使用權 |
+| Resource Token | 指定內部資源使用權 |
+| Media Key | 媒體端對端加密 |
+
+各類憑證必須具有不同用途與授權範圍，
+不得以單一長效 Token 取代全部授權機制。
+
+邀請連結不得直接包含 Network AuthKey、
+OAuth Secret 或長效資源存取憑證。
+
+### 6.4 工作階段生命週期
+
+```mermaid
+stateDiagram-v2
+    [*] --> Pending
+    Pending --> IdentityVerified
+    IdentityVerified --> NetworkProvisioning
+    NetworkProvisioning --> NodeVerified
+    NodeVerified --> Active
+    Active --> Reconnecting
+    Reconnecting --> Active
+    Active --> Revoking
+    Reconnecting --> Revoking
+    Pending --> Expired
+    Active --> Revoking: Session Expired
+    Revoking --> Revoked
+    Revoked --> [*]
+    Expired --> [*]
+```
+
+### 6.5 主動撤銷機制
+
+當管理員撤銷權限、主持人移除訪客、
+工作階段到期或會議結束時：
+
+1. 將工作階段標記為不可使用。
+2. 停止簽發新的 Resource Token。
+3. 主動中斷既有資源連線與串流。
+4. 中斷 LiveKit Participant。
+5. 阻止舊 Room Token 在撤銷後重新加入。
+6. 呼叫 NetworkProvider 移除對應臨時節點。
+7. 清除客戶端的暫存憑證。
+8. 寫入稽核紀錄。
+
+Ephemeral Node 自動清理僅作為補充機制。
+
+不得將 AuthKey 過期視為已註冊節點的權限失效，
+也不得假設程式關閉時節點一定會立即從控制平面消失。
+
+若網路控制平面暫時無法撤銷節點，
+Resource Gateway 仍須能拒絕已撤銷的工作階段。
+
+---
+
+## 7. 桌面客戶端架構
+
+### 7.1 技術選型
+
+| 層級 | 建議技術 |
+|---|---|
+| Desktop Framework | Tauri v2 |
+| UI Framework | Vue 3 + TypeScript |
+| Desktop Native Layer | Rust |
+| Network Core | Go + tsnet |
+| WebRTC Core | Pion / 相容的原生 WebRTC SDK |
+| Media Pipeline | 原生擷取 API / GStreamer / FFmpeg |
+| IPC | 受限的 Named Pipe / Unix Domain Socket |
+| Local Storage | OS Credential Store / Ephemeral Memory |
+
+### 7.2 模組結構
+
+```text
+Desktop Collaboration App
+|
++-- UI Layer
+|   +-- Meeting Workspace
+|   +-- Resource Workspace
+|   +-- Chat Panel
+|   +-- Device Settings
+|   +-- Connection Diagnostics
+|
++-- Application Core
+|   +-- Session Controller
+|   +-- Permission Controller
+|   +-- Resource Client
+|   +-- Collaboration Client
+|
++-- Embedded Network Engine
+|   +-- tsnet
+|   +-- Control Plane Adapter
+|   +-- Secure HTTP Transport
+|   +-- UDP Transport Adapter
+|   +-- Network State Monitor
+|
++-- Native Media Engine
+|   +-- Screen Capture
+|   +-- Camera Capture
+|   +-- Audio Capture
+|   +-- Encoder / Decoder
+|   +-- WebRTC Transport
+|   +-- Audio Processing
+|
++-- Security Layer
+    +-- Credential Store
+    +-- IPC Access Control
+    +-- Certificate Validation
+    +-- Session Lifecycle
+```
+
+### 7.3 Userspace Network Stack
+
+tsnet 建立的是應用程式內部的 Userspace TCP/IP Stack，
+而非系統層級的 TUN 虛擬網卡。
+
+因此：
+
+- 不依賴系統級 VPN 路由。
+- 不需要為一般應用流量設定路由表。
+- 不影響其他應用程式的正常網路連線。
+- 只有透過指定網路介面發出的請求才會進入 Overlay。
+- WebView 與其他系統 Socket 不會自動使用 tsnet。
+
+客戶端的網路存取必須由 Application Core 統一代理。
+
+### 7.4 安全 HTTP Transport
+
+企業資源請求路徑：
+
+```text
+Vue UI
+  |
+Restricted IPC
+  |
+Application Core
+  |
+Resource Client
+  |
+tsnet.Dial()
+  |
+WireGuard Overlay
+  |
+Resource Gateway
+```
+
+UI 不得直接指定任意 IP、Host 或 Port。
+
+所有資源請求必須使用 Resource ID，
+並由伺服器端判定實際的資源位置與操作範圍。
+
+### 7.5 WebRTC Transport Adapter
+
+原生媒體引擎與 tsnet 的整合為核心技術驗證項目。
+
+候選實作：
+
+```text
+Native Media Capture
+         |
+       Encoder
+         |
+     Pion WebRTC
+         |
+  Custom ICE Transport
+         |
+   tsnet.ListenPacket()
+         |
+   WireGuard Overlay
+         |
+      LiveKit SFU
+```
+
+驗證重點：
+
+- Pion SettingEngine 自訂網路介面。
+- ICE UDP Mux。
+- Overlay IP Candidate 宣告。
+- DTLS / SRTP 相容性。
+- LiveKit SDK 的 Transport 注入能力。
+- Signaling Dialer 注入。
+- Reconnect 與 ICE Restart。
+- Direct / Relay 路徑切換。
+- 禁止媒體流量繞過 Overlay。
+
+上述架構存在實作途徑，但不代表現有 SDK
+已完整支援 tsnet Transport。
+
+若 LiveKit SDK 不提供必要的網路注入能力，
+需評估版本固定、Adapter 擴充、SDK 修改，
+或替代原生媒體引擎的開發成本。
+
+### 7.6 跨平台支援
+
+#### Windows
+
+- Windows Graphics Capture。
+- WASAPI。
+- Media Foundation。
+- Direct3D。
+- GPU 硬體編解碼。
+
+#### Linux
+
+- PipeWire。
+- xdg-desktop-portal。
+- Wayland。
+- X11 Capture。
+- VA-API。
+- PulseAudio / PipeWire Audio。
+
+桌面客戶端以可攜式封裝為設計目標，
+但不得承諾完全沒有作業系統執行環境依賴。
+
+Tauri WebView、Linux 系統函式庫、
+螢幕擷取權限與 GPU 驅動仍須納入支援矩陣。
+
+---
+
+## 8. 即時協作與媒體架構
+
+### 8.1 核心功能
+
+- 多方語音通話。
+- 多方視訊通話。
+- 全螢幕分享。
+- 指定視窗分享。
+- 系統音訊分享。
+- 即時文字訊息。
+- 主持人權限管理。
+- 等候室。
+- 參與者移除。
+- 螢幕分享權限控制。
+- 連線品質監控。
+
+### 8.2 統一 SFU 拓撲
+
+第一版統一使用 LiveKit SFU，
+不實作 P2P Mesh 與 SFU 動態切換。
+
+```text
+           +----------------+
+           |   LiveKit SFU  |
+           +----------------+
+            /      |       \
+           /       |        \
+        Host     Guest A   Guest B
+```
+
+理由：
+
+- 訪客之間無須直接建立網路連線。
+- 簡化 ACL 與租戶隔離。
+- 降低終端裝置上傳頻寬需求。
+- 支援多方媒體訂閱。
+- 統一會議生命週期。
+- 降低客戶端媒體拓撲維護成本。
+
+客戶端至 SFU 的連線優先採用 WireGuard Direct，
+必要時才使用加密中繼。
+
+WireGuard Direct 並不代表整場會議為 P2P Mesh；
+SFU 仍負責應用層媒體轉發。
+
+### 8.3 媒體加密
+
+媒體安全分為三層：
+
+| 層級 | 技術 |
+|---|---|
+| 網路層 | WireGuard |
+| 媒體傳輸層 | DTLS-SRTP |
+| 媒體內容層 | End-to-End Encryption |
+
+一般企業模式：
+
+- WireGuard 加密。
+- HTTPS / WSS。
+- DTLS-SRTP。
+
+高安全模式：
+
+- 強制啟用經驗證的媒體 E2EE。
+- 安全金鑰分發。
+- 參與者異動時進行金鑰輪替。
+- 禁止未授權錄音與伺服器端錄影。
+- 加密金鑰不得提供給未授權的 SFU 或其他服務。
+
+E2EE 不等於信令與所有中繼資料都不可見。
+
+若金鑰由管理後端產生或保存，
+仍須明確定義對該後端的信任假設。
+
+E2EE 模式與伺服器端錄影、AI 逐字稿、
+內容分析功能可能互相衝突，
+應依企業政策明確選擇。
+
+### 8.4 網路品質最佳化
+
+媒體傳輸優先順序：
+
+1. 語音。
+2. 螢幕分享。
+3. 攝影機視訊。
+4. 非即時背景資料。
+
+系統應支援：
+
+- Adaptive Bitrate。
+- Simulcast / SVC。
+- Packet Loss Recovery。
+- Audio Priority。
+- Bandwidth Estimation。
+- Dynamic FPS。
+- Dynamic Resolution。
+- Congestion Control。
+- Echo Cancellation。
+- Noise Suppression。
+- Automatic Gain Control。
+
+### 8.5 螢幕分享最佳化
+
+| 模式 | 建議目標 |
+|---|---|
+| 文件簡報 | 1080p / 5–15 FPS |
+| 一般桌面操作 | 1080p / 15–30 FPS |
+| 動態內容 | 720p–1080p / 30 FPS |
+| 低頻寬模式 | 720p 或以下，自動調節 |
+
+實際解析度及 FPS 應依編碼能力、
+畫面變動程度及網路品質動態調整。
+
+---
+
+## 9. Enterprise Resource Gateway
+
+### 9.1 核心定位
+
+Resource Gateway 是本平台的核心企業資安邊界。
+
+所有訪客對企業內部服務的請求，
+必須先經過 Resource Gateway。
+
+Gateway 負責：
+
+- 身分驗證。
+- 工作階段檢查。
+- Overlay 節點身分確認。
+- 資源授權。
+- 操作授權。
+- 請求限制。
+- 安全代理。
+- 存取稽核。
+- 權限撤銷。
+- 資料防外洩政策。
+
+### 9.2 資源註冊模型
+
+企業管理員不得直接開放整個內網網段。
+
+所有可使用服務都必須註冊為 Resource。
+
+```typescript
+interface EnterpriseResource {
+  resourceId: string;
+  tenantId: string;
+
+  name: string;
+  description: string;
+
+  type:
+    | 'web_application'
+    | 'rest_api'
+    | 'knowledge_base'
+    | 'document_service'
+    | 'private_ai'
+    | 'custom_connector';
+
+  connectorId: string;
+
+  allowedActions: string[];
+
+  classification:
+    | 'public'
+    | 'internal'
+    | 'confidential'
+    | 'restricted';
+
+  guestAccessEnabled: boolean;
+  approvalRequired: boolean;
+
+  enabled: boolean;
+}
+```
+
+內部服務的實際 Host、Port、
+驗證資訊及路由設定儲存在伺服器端或 Connector。
+
+不得由訪客指定或修改。
+
+### 9.3 Resource Gateway 存取流程
+
+```mermaid
+sequenceDiagram
+    participant U as Desktop App
+    participant G as Resource Gateway
+    participant P as Policy Engine
+    participant C as Enterprise Connector
+    participant S as Internal Service
+
+    U->>G: Resource ID + Action + Session Token
+    G->>G: Verify Overlay Node Identity
+    G->>P: Validate Session and Permission
+
+    alt Authorized
+        P-->>G: Allow
+        G->>C: Signed Scoped Request
+        C->>C: Validate Local Resource Policy
+        C->>S: Execute Allowed Operation
+        S-->>C: Response
+        C-->>G: Filtered Response
+        G-->>U: Authorized Result
+    else Denied
+        P-->>G: Deny
+        G-->>U: Access Denied
+    end
+```
+
+### 9.4 資源權限模型
+
+採用 RBAC 與 ABAC 混合授權方式。
+
+RBAC：
+
+- Administrator。
+- Host。
+- Employee。
+- Guest。
+- Observer。
+
+ABAC：
+
+- Tenant ID。
+- Resource ID。
+- Session ID。
+- Room ID。
+- Identity Assurance。
+- Device Identity。
+- Data Classification。
+- Allowed Action。
+- Access Expiration。
+- Approval State。
+
+授權範例：
+
+```json
+{
+  "resourceId": "private-knowledge-base",
+  "subject": {
+    "role": "guest",
+    "sessionId": "session-8f92a"
+  },
+  "permissions": [
+    "search",
+    "read"
+  ],
+  "conditions": {
+    "roomId": "meeting-001",
+    "approvalRequired": true,
+    "expiresAt": "2027-01-01T09:00:00Z"
+  }
+}
+```
+
+### 9.5 安全代理限制
+
+Gateway 必須防止被濫用為通用內網代理。
+
+必要防護：
+
+- 伺服器端 Resource Allowlist。
+- 固定目標服務與允許的路徑。
+- HTTP Method Allowlist。
+- 請求及回應大小限制。
+- Rate Limiting。
+- SSRF 防護。
+- DNS Rebinding 防護。
+- 未核准 Redirect 阻擋。
+- Header Sanitization。
+- Path Traversal 防護。
+- 租戶隔離。
+- Token Replay 防護。
+- Request Timeout。
+- 活躍連線撤銷。
+
+對於資料庫、SSH、RDP、
+任意 TCP Tunnel 等高風險資源，
+第一版不提供直接存取功能。
+
+若未來需要支援，應採用專門的受控協定代理，
+不得直接開放通用網路轉送能力。
+
+---
+
+## 10. Enterprise Connector
+
+### 10.1 核心定位
+
+Enterprise Connector 是部署於企業內網中的輕量服務代理。
+
+它負責在企業內部服務與 Resource Gateway 之間
+建立受控的安全通訊通道。
+
+```text
+Collaboration Overlay
+          |
+   Resource Gateway
+          |
+   Authenticated Channel
+          |
+---------------------------- Enterprise Boundary
+          |
+  Enterprise Connector
+          |
+    Resource Allowlist
+          |
+   +------+------+------+
+   |      |      |      |
+  RAG    DMS    ERP    API
+```
+
+### 10.2 Connector 設計原則
+
+- 主動建立 Outbound Connection。
+- 不要求內部業務伺服器開放公網入站 Port。
+- 使用 mTLS 驗證 Gateway 與 Connector。
+- 使用獨立服務身分。
+- 支援金鑰輪替。
+- 僅存取預先註冊的內部服務。
+- 驗證所有請求的資源及操作權限。
+- 不提供通用內網路由能力。
+- 具備健康檢查及自動重連能力。
+
+Gateway 與 Connector 之間可依部署模式，
+使用 Overlay 內的 mTLS 連線，
+或企業核准的出站安全通道。
+
+### 10.3 Connector 運作方式
+
+1. IT 管理員部署 Enterprise Connector。
+2. 使用單次 Enrollment Token 註冊 Connector。
+3. 建立專屬 Connector Identity。
+4. Connector 主動連向已核准的 Resource Gateway。
+5. 取得已核准的 Resource Mapping。
+6. 接受限定資源與操作的簽章請求。
+7. 執行內部服務操作。
+8. 回傳經政策檢查的結果。
+9. 持續回報健康狀態與安全事件。
+
+Connector 必須同時驗證：
+
+- Gateway 身分。
+- Request Signature。
+- Tenant ID。
+- Resource ID。
+- Action。
+- Request Expiration。
+- Replay Protection。
+- 本地資源允許清單。
+
+不得僅因請求來自 Gateway 就直接信任。
+
+### 10.4 Connector 執行環境
+
+建議支援：
+
+- Windows Service。
+- Linux systemd Service。
+- Docker Container。
+- Kubernetes Deployment。
+
+企業內網端的 Connector 可以由 IT 管理員安裝，
+這與外部訪客無須安裝獨立 VPN 的產品承諾並不衝突。
+
+### 10.5 Credential Isolation
+
+內部服務的 Access Token、API Key、
+Service Account Credential 或資料庫密碼，
+只能由受信任的 Connector 或 Secret Store 管理。
+
+不得直接傳遞給終端訪客。
+
+優先使用：
+
+- 每資源獨立服務身分。
+- OAuth Delegation。
+- On-Behalf-Of Token。
+- 短效服務憑證。
+- 最小權限 Service Account。
+
+若無法將使用者身分傳遞至內部業務系統，
+Connector 必須保留原始使用者身分及操作紀錄，
+並明確限制共享服務帳號的權限。
+
+---
+
+## 11. 企業協作工作空間
+
+### 11.1 Workspace 概念
+
+平台不再以單一會議房間作為全部功能的容器。
+
+新增 Collaboration Workspace，
+作為會議、成員、企業資源與權限的統一管理單位。
+
+```text
+Collaboration Workspace
+|
++-- Members
+|
++-- Meetings
+|   +-- Audio / Video
+|   +-- Screen Sharing
+|   +-- Chat
+|
++-- Authorized Resources
+|   +-- Knowledge Base
+|   +-- Documents
+|   +-- Private AI
+|   +-- Internal Applications
+|
++-- Permissions
+|
++-- Activity History
+```
+
+### 11.2 會議與資源整合
+
+主持人可在會議中，
+針對指定與會者開放經管理員核准的企業資源。
+
+例如：
+
+1. 企業員工建立遠端技術支援會議。
+2. 外部工程師透過邀請連結加入。
+3. 主持人授權指定產品文件。
+4. 外部工程師在協作工作空間查看文件。
+5. 主持人開放經核准的唯讀診斷 API。
+6. 外部工程師取得診斷結果，但不能連線到其他系統。
+7. 會議結束後，相關權限自動撤銷。
+
+### 11.3 內部服務呈現方式
+
+第一版優先支援 API-Based Integration：
+
+- 原生資源面板。
+- 文件檢視器。
+- 知識庫查詢。
+- AI Chat Interface。
+- 結構化資料展示。
+
+後續版本再支援企業 Web Application 代理。
+
+若使用內嵌 WebView 顯示第三方或企業 Web 內容，
+必須與具備原生 IPC 權限的可信 UI 隔離。
+
+不得允許內部網頁直接呼叫任意本地網路、
+檔案或 Tauri Native API。
+
+### 11.4 資料使用限制
+
+依照企業政策支援：
+
+- 唯讀模式。
+- 下載限制。
+- 列印限制。
+- 剪貼簿限制。
+- 使用者浮水印。
+- 敏感欄位遮罩。
+- 操作二次確認。
+- 主管核准。
+- 工作階段到期撤銷。
+
+這些能力可以降低資料外洩風險，
+但無法保證阻止訪客使用外部攝影設備、
+作業系統截圖或其他方式保存已顯示的資料。
+
+---
+
+## 12. 網路隔離與 Zero Trust Policy
+
+### 12.1 網路角色設計
+
+```text
+tag:collab-client
+tag:collab-sfu
+tag:collab-gateway
+tag:collab-api
+tag:enterprise-connector
+```
+
+網路角色與應用程式使用者角色分開管理。
+
+例如：
+
+- 網路角色：collab-client。
+- 應用角色：guest、employee、host。
+
+不得使用網路 Tag 直接代表所有業務權限。
+
+### 12.2 基礎 ACL 範例
+
+以下為專屬協作 Tailnet 的概念性 ACL。
+
+實際政策須由對應 NetworkProvider
+進行語法轉換與相容性檢查。
+
+```json
+{
+  "tagOwners": {
+    "tag:collab-client": ["autogroup:admin"],
+    "tag:collab-sfu": ["autogroup:admin"],
+    "tag:collab-gateway": ["autogroup:admin"],
+    "tag:collab-api": ["autogroup:admin"],
+    "tag:enterprise-connector": ["autogroup:admin"]
+  },
+  "acls": [
+    {
+      "action": "accept",
+      "src": ["tag:collab-client"],
+      "dst": [
+        "tag:collab-sfu:443,7882",
+        "tag:collab-gateway:443",
+        "tag:collab-api:443"
+      ]
+    },
+    {
+      "action": "accept",
+      "src": ["tag:enterprise-connector"],
+      "dst": [
+        "tag:collab-gateway:8443"
+      ]
+    }
+  ]
+}
+```
+
+此範例假設：
+
+- LiveKit Signaling 透過 HTTPS 443。
+- LiveKit 使用 ICE UDP Mux 7882。
+- Connector 主動連接 Gateway 8443。
+- 所有服務皆透過受控網路介面提供。
+- 沒有其他會放寬權限的既有 ACL 或 Grants。
+
+若啟用 ICE TCP 7881 或其他傳輸機制，
+必須依實際需求增加最小範圍的規則。
+
+此 ACL 不應直接視為完整的正式部署設定。
+
+### 12.3 存取控制矩陣
+
+| 來源 | 目標 | 預設狀態 |
+|---|---|---|
+| Client | SFU | Allow |
+| Client | Collaboration API | Allow |
+| Client | Resource Gateway | Allow |
+| Client | Other Client | Deny |
+| Client | Enterprise Connector | Deny |
+| Client | Internal Service | Deny |
+| Client | Internal Subnet | Deny |
+| Client | Exit Node | Deny |
+| Connector | Gateway | Allow |
+| Connector | Approved Resources | Allow |
+| Connector | Arbitrary Internal Resources | Deny |
+
+Connector 對企業內部資源的限制，
+須同時透過本地 Allowlist、
+企業防火牆及服務權限執行。
+
+### 12.4 租戶隔離
+
+預設採用企業專屬協作網路。
+
+每個 Tenant 應具備獨立的：
+
+- Network Identity。
+- Tenant Policy。
+- Resource Registry。
+- Connector Identity。
+- Session Namespace。
+- Secret Scope。
+- Audit Scope。
+
+私有化部署預設以單一企業租戶為單位。
+
+若未來提供 SaaS 多租戶模式，
+必須額外驗證網路、資料、金鑰、
+媒體房間與管理介面的跨租戶隔離。
+
+不得只依賴前端傳入的 Tenant ID 進行隔離。
+
+---
+
+## 13. NAT 穿透與網路中繼
+
+### 13.1 連線策略
+
+優先採用：
+
+1. WireGuard UDP Direct。
+2. Private Peer Relay（若控制平面及版本支援）。
+3. Private DERP Relay。
+4. 企業政策允許的公共 DERP Relay。
+
+實際連線路徑由網路引擎選擇及監控。
+
+### 13.2 Direct Connection
+
+優點：
+
+- 較低延遲。
+- 較高吞吐量。
+- 減少中繼伺服器頻寬成本。
+
+### 13.3 DERP Relay
+
+當 Direct Connection 無法建立時，
+可使用 DERP 轉送 WireGuard 加密封包。
+
+DERP 無須解密媒體內容，
+但仍會產生頻寬消耗與額外延遲。
+
+公開 DERP 不應被視為具有保證吞吐量的媒體 CDN。
+
+### 13.4 私有化中繼模式
+
+支援：
+
+- Headscale Embedded DERP。
+- 獨立 Self-Hosted DERP。
+- 經相容性驗證的 Peer Relay。
+- 多區域自有 Relay。
+
+嚴格私有化部署必須停用未核准的公共 Relay Map。
+
+若沒有可用 Direct Connection，
+且所有核准的 Relay 都無法連線，
+系統應明確回報連線失敗，
+不得偷偷切換至未授權的外部中繼。
+
+### 13.5 關於 STUN / TURN
+
+本平台的目標是避免額外維護
+面向公網的 WebRTC STUN / TURN 基礎設施。
+
+但 WireGuard Overlay 本身仍可能使用
+STUN、NAT Traversal 與 Relay 機制建立連線。
+
+因此不得宣稱完全消除 NAT 穿透需求、
+所有中繼服務或所有外部網路依賴。
+
+---
+
+## 14. 伺服器端部署架構
+
+### 14.1 單機私有化部署
+
+適用於小型企業、PoC 與單一機構。
+
+```text
+Enterprise Collaboration Server
+|
++-- Caddy
+|
++-- Management API
+|
++-- Identity Service
+|
++-- Session Manager
+|
++-- Policy Engine
+|
++-- Headscale
+|
++-- Resource Gateway
+|
++-- Collaboration API
+|
++-- LiveKit SFU
+|
++-- DERP
+|
++-- Database
+|
++-- Audit Service
+```
+
+Enterprise Connector 另外部署於可存取
+企業內部業務資源的安全網路區域。
+
+### 14.2 企業分離式部署
+
+```text
+DMZ / Control Zone
+|
++-- HTTPS Bootstrap
++-- Identity Service
++-- Network Control Plane
++-- Relay Infrastructure
+
+Collaboration Zone
+|
++-- LiveKit SFU
++-- Resource Gateway
++-- Collaboration API
+
+Enterprise Internal Zone
+|
++-- Enterprise Connector
++-- Internal Services
+
+Management Zone
+|
++-- Admin Console
++-- Policy Management
++-- Database
++-- Secret Store
++-- Audit Service
++-- Monitoring
+```
+
+原則：
+
+- 公網只暴露必要 Bootstrap、控制及 Relay 端點。
+- SFU 與 Resource Gateway 的一般存取限定於 Overlay。
+- 管理介面限定管理網路及管理員身分。
+- Enterprise Connector 不對一般訪客開放。
+- 內部業務系統不直接暴露於公網。
+
+### 14.3 部署方式
+
+第一版：
+
+- Docker Compose。
+- 自動化安裝腳本。
+- Web-Based Setup Wizard。
+- 設定檢查與健康檢查。
+
+企業進階版：
+
+- Kubernetes。
+- Helm Chart。
+- 外部 PostgreSQL。
+- Redis（分散式 LiveKit 等部署需求）。
+- 外部 Secret Manager。
+- 多區域 SFU / Relay。
+- 高可用 API Service。
+
+Headscale 高可用及資料庫架構，
+須依所選版本與官方支援能力個別驗證，
+不得假設所有元件都可以直接水平擴展。
+
+### 14.4 TLS 與憑證
+
+HTTPS / WSS 仍為必要安全機制。
+
+支援：
+
+- 公開受信任 CA。
+- ACME 自動憑證。
+- 企業私有 CA。
+- 客戶指定憑證。
+- Connector mTLS Certificate。
+
+私有 CA 部署須設計安全的信任根分發方式。
+
+客戶端不得透過停用 TLS 憑證驗證
+來簡化初次部署流程。
+
+---
+
+## 15. 管理後台
+
+### 15.1 Dashboard
+
+顯示：
+
+- 即時在線使用者。
+- 進行中會議。
+- 活躍工作階段。
+- 活躍 Overlay Nodes。
+- Connector 狀態。
+- 已註冊企業資源。
+- Direct / Relay 連線比例。
+- 網路頻寬。
+- 安全告警。
+- 異常授權事件。
+
+### 15.2 管理功能
+
+```text
+Admin Console
+|
++-- Overview
+|
++-- Organization
+|   +-- Members
+|   +-- Roles
+|   +-- Identity Providers
+|
++-- Network
+|   +-- Network Provider
+|   +-- Nodes
+|   +-- ACL / Policy Validation
+|   +-- Relay Configuration
+|
++-- Collaboration
+|   +-- Workspaces
+|   +-- Meetings
+|   +-- Guest Invitations
+|
++-- Enterprise Resources
+|   +-- Connectors
+|   +-- Resource Registry
+|   +-- Access Policies
+|
++-- Security
+|   +-- Active Sessions
+|   +-- Approval Requests
+|   +-- Revocation
+|   +-- Audit Logs
+|   +-- Security Alerts
+|
++-- System
+    +-- Configuration
+    +-- Monitoring
+    +-- Backup
+    +-- Updates
+```
+
+### 15.3 安全稽核
+
+稽核事件應包含：
+
+- Timestamp。
+- Tenant ID。
+- User ID。
+- Session ID。
+- Node ID。
+- Workspace ID。
+- Resource ID。
+- Action。
+- Authorization Result。
+- Denial Reason。
+- Correlation ID。
+
+必須記錄：
+
+- 使用者登入與驗證。
+- 訪客邀請。
+- AuthKey 簽發。
+- 節點註冊。
+- 資源權限變更。
+- 資源存取。
+- 會議加入與離開。
+- 主持人操作。
+- 權限撤銷。
+- Connector 註冊。
+- 管理員政策修改。
+
+不得在日誌中保存：
+
+- 明文 AuthKey。
+- OAuth Client Secret。
+- Session Token。
+- Media Encryption Key。
+- 不必要的敏感文件內容。
+- 不必要的醫療或個人資料。
+
+---
+
+## 16. 資安與威脅模型
+
+### 16.1 基本信任假設
+
+- 不完全信任訪客裝置。
+- 不信任僅由客戶端宣告的角色。
+- 不信任僅由客戶端宣告的 Node ID。
+- 不因節點位於 Overlay 就允許全部操作。
+- 不允許 Connector 存取未註冊資源。
+- 不以內網位置取代使用者身分驗證。
+
+### 16.2 主要威脅與防護
+
+| 威脅 | 防護措施 |
+|---|---|
+| 邀請連結外洩 | 短效邀請、OTP、單次使用、核准機制 |
+| AuthKey 外洩 | 單次使用、短效期限、Rate Limit |
+| Node Identity 偽造 | 可信網路身分查詢及工作階段綁定 |
+| 訪客橫向移動 | 專屬 Overlay、最小 ACL、禁止子網路路由 |
+| 跨租戶存取 | 獨立租戶政策與伺服器端權限驗證 |
+| Gateway SSRF | 固定 Resource Mapping、目標 Allowlist |
+| Connector 遭入侵 | 最小服務權限、網路分區、獨立身分 |
+| Token Replay | 短效 Token、Nonce、Audience、身分綁定 |
+| 權限撤銷失敗 | 即時應用層拒絕、連線中斷、背景重試 |
+| 中間人攻擊 | WireGuard、TLS、mTLS、憑證驗證 |
+| 偽造客戶端更新 | Code Signing、簽章更新、版本政策 |
+| 惡意內嵌網頁 | WebView 隔離、CSP、IPC Allowlist |
+| 媒體內容外洩 | E2EE、錄影政策、最小授權 |
+| 大量惡意註冊 | Rate Limit、Quota、邀請驗證、封鎖機制 |
+
+### 16.3 Fail-Closed 原則
+
+新工作階段及企業資源授權預設 Fail-Closed。
+
+當以下情況發生：
+
+- Session Manager 無法驗證工作階段。
+- Policy Engine 無法確認資源權限。
+- Node Identity 無法確認。
+- Connector 身分失效。
+- 簽章驗證失敗。
+- Resource Mapping 不一致。
+
+系統必須拒絕新的資源存取。
+
+對已建立的語音或視訊會議，
+可依企業政策提供有明確上限的短暫容錯時間，
+避免短時間控制服務故障直接造成整場會議中斷。
+
+高安全模式可要求立即中斷。
+
+### 16.4 軟體供應鏈安全
+
+正式產品必須具備：
+
+- Windows Code Signing。
+- Linux Package / Artifact Signing。
+- 更新簽章驗證。
+- SBOM。
+- Dependency Vulnerability Scanning。
+- 固定依賴版本。
+- CVE 追蹤與修補流程。
+- 第三方授權檢查。
+- 安全發布與回滾機制。
+
+---
+
+## 17. 效能與資源規劃
+
+### 17.1 控制平面與媒體平面分離
+
+控制平面主要負責：
+
+- 節點管理。
+- 身分管理。
+- 金鑰協調。
+- 網路政策。
+- 工作階段管理。
+
+媒體平面主要負責：
+
+- 音訊轉送。
+- 視訊轉送。
+- 螢幕分享。
+- 媒體訂閱。
+- 頻寬管理。
+
+兩者應分別壓測及規劃容量。
+
+不可直接以控制平面可承載的節點數，
+推估同時進行的視訊會議人數。
+
+### 17.2 SFU 頻寬模型
+
+假設：
+
+- 一位分享者。
+- 螢幕分享 Bitrate 為 4 Mbps。
+- 29 位觀看者。
+- 不考慮協定額外開銷。
+
+Mesh 模式：
+
+    分享者上傳 = 4 × 29
+               = 116 Mbps
+
+SFU 模式：
+
+    分享者上傳 = 4 Mbps
+
+    SFU 對觀看者傳送 = 4 × 29
+                     = 116 Mbps
+
+因此 SFU 能降低終端裝置上傳壓力，
+但仍須提供足夠的伺服器網路頻寬。
+
+若媒體經過 DERP Relay，
+中繼伺服器的雙向頻寬也必須納入容量規劃。
+
+### 17.3 初始伺服器配置
+
+以下為 PoC 與小型測試環境的起始配置，
+不是正式容量保證。
+
+| 元件 | CPU | RAM |
+|---|---:|---:|
+| Headscale | 1–2 vCPU | 1–2 GB |
+| Management API | 2 vCPU | 2–4 GB |
+| Resource Gateway | 2 vCPU | 2–4 GB |
+| LiveKit SFU | 4–8 vCPU | 4–8 GB |
+| DERP Relay | 2 vCPU | 2 GB |
+| Database | 2 vCPU | 4 GB |
+
+正式部署需依照：
+
+- 同時在線人數。
+- 房間數量。
+- 攝影機啟用比例。
+- 螢幕分享數量。
+- Bitrate。
+- Direct / Relay 比例。
+- 資源 API 請求量。
+- E2EE 與媒體處理功能。
+
+進行實際測量與容量調整。
+
+---
+
+## 18. 使用者操作流程
+
+### 18.1 系統管理員首次部署
+
+1. 部署 Collaboration Server。
+2. 設定企業域名與 TLS。
+3. 選擇 Headscale 或 BYO Tailscale。
+4. 設定網路政策及 Relay。
+5. 設定企業 Identity Provider。
+6. 部署 Enterprise Connector。
+7. 註冊允許存取的企業資源。
+8. 執行網路與資安自我檢查。
+9. 建立企業 Workspace。
+10. 啟用服務。
+
+### 18.2 企業員工
+
+1. 開啟桌面客戶端。
+2. 使用企業 SSO 登入。
+3. 自動建立受控的 Overlay 連線。
+4. 進入 Workspace。
+5. 建立會議或使用授權資源。
+6. 邀請外部合作夥伴。
+7. 管理訪客在會議中的資源權限。
+
+### 18.3 外部訪客
+
+1. 收到企業發出的邀請連結。
+2. 開啟或下載桌面客戶端。
+3. 完成訪客身分驗證。
+4. 依政策等待主持人核准。
+5. 取得短期 Network AuthKey。
+6. 客戶端自動建立 Overlay 連線。
+7. 驗證節點身分並啟用工作階段。
+8. 加入視訊會議。
+9. 使用被授權的企業資源。
+10. 離開後自動進入權限撤銷與清理流程。
+
+訪客不需要：
+
+- 自行安裝 Tailscale。
+- 註冊 Tailscale 帳號。
+- 設定 VPN Server。
+- 手動輸入內網 IP。
+- 設定網路路由。
+
+訪客仍需執行桌面應用程式，
+並依作業系統要求授予攝影機、
+麥克風或螢幕擷取權限。
+
+---
+
+## 19. API 設計
+
+### 19.1 身分與工作階段
+
+```text
+POST   /api/v1/auth/login
+POST   /api/v1/auth/guest/verify
+POST   /api/v1/sessions
+GET    /api/v1/sessions/{id}
+POST   /api/v1/sessions/{id}/refresh
+POST   /api/v1/sessions/{id}/revoke
+```
+
+### 19.2 網路管理
+
+```text
+GET    /api/v1/network/providers
+POST   /api/v1/network/validate
+POST   /api/v1/network/enroll
+POST   /api/v1/network/verify-node
+GET    /api/v1/network/nodes
+DELETE /api/v1/network/nodes/{id}
+GET    /api/v1/network/health
+```
+
+### 19.3 Workspace 與會議
+
+```text
+POST   /api/v1/workspaces
+GET    /api/v1/workspaces/{id}
+POST   /api/v1/workspaces/{id}/invite
+
+POST   /api/v1/meetings
+GET    /api/v1/meetings/{id}
+POST   /api/v1/meetings/{id}/join
+POST   /api/v1/meetings/{id}/leave
+POST   /api/v1/meetings/{id}/end
+```
+
+### 19.4 資源與 Connector
+
+```text
+GET    /api/v1/resources
+POST   /api/v1/resources
+GET    /api/v1/resources/{id}
+PATCH  /api/v1/resources/{id}
+
+POST   /api/v1/resources/{id}/access
+POST   /api/v1/resources/{id}/authorize
+POST   /api/v1/resources/{id}/revoke
+
+POST   /api/v1/connectors/enroll
+GET    /api/v1/connectors
+GET    /api/v1/connectors/{id}/health
+DELETE /api/v1/connectors/{id}
+```
+
+### 19.5 稽核
+
+```text
+GET    /api/v1/audit/events
+GET    /api/v1/audit/sessions/{id}
+GET    /api/v1/audit/resources/{id}
+```
+
+所有 API 必須在伺服器端驗證：
+
+- Caller Identity。
+- Tenant Boundary。
+- Role。
+- Resource Permission。
+- Session Status。
+
+以上 API 為初步介面規格，
+實際公開範圍需依部署區域與安全責任調整。
+
+管理 API、資源操作 API 不應全部暴露於公網。
+
+---
+
+## 20. 核心資料模型
+
+```text
+Organization
+    |
+    +-- Users
+    |
+    +-- NetworkProviders
+    |
+    +-- Workspaces
+    |     |
+    |     +-- Members
+    |     +-- Meetings
+    |     +-- Invitations
+    |     +-- ResourceGrants
+    |
+    +-- Sessions
+    |     |
+    |     +-- NetworkNodes
+    |     +-- RoomGrants
+    |     +-- ResourceGrants
+    |
+    +-- Connectors
+    |     |
+    |     +-- Resources
+    |
+    +-- Policies
+    |
+    +-- AuditEvents
+```
+
+主要資料表：
+
+- organizations
+- users
+- identities
+- roles
+- workspaces
+- workspace_members
+- meetings
+- participants
+- invitations
+- sessions
+- network_providers
+- network_nodes
+- connectors
+- resources
+- resource_permissions
+- access_grants
+- access_policies
+- audit_events
+- security_events
+
+所有具租戶歸屬的資料，
+必須以 tenant_id 作為強制隔離欄位，
+並透過資料庫與應用層共同執行隔離。
+
+---
+
+## 21. 專案程式碼結構
+
+建議採用 Monorepo 管理。
+
+```text
+private-collaboration-platform/
+|
++-- apps/
+|   +-- desktop/
+|   |   +-- src/
+|   |   +-- src-tauri/
+|   |
+|   +-- admin-console/
+|   |
+|   +-- connector-agent/
+|
++-- services/
+|   +-- bootstrap-api/
+|   +-- identity-service/
+|   +-- session-manager/
+|   +-- policy-engine/
+|   +-- collaboration-api/
+|   +-- resource-gateway/
+|   +-- audit-service/
+|
++-- engines/
+|   +-- network-engine/
+|   |   +-- tsnet/
+|   |   +-- providers/
+|   |   +-- transport/
+|   |   +-- diagnostics/
+|   |
+|   +-- media-engine/
+|       +-- capture/
+|       +-- codecs/
+|       +-- webrtc/
+|       +-- transport/
+|       +-- playback/
+|
++-- packages/
+|   +-- shared-types/
+|   +-- protocol/
+|   +-- ui-components/
+|   +-- policy-sdk/
+|   +-- connector-sdk/
+|
++-- infrastructure/
+|   +-- docker/
+|   +-- compose/
+|   +-- kubernetes/
+|   +-- caddy/
+|   +-- headscale/
+|   +-- livekit/
+|   +-- monitoring/
+|
++-- tests/
+|   +-- unit/
+|   +-- integration/
+|   +-- network/
+|   +-- security/
+|   +-- performance/
+|
++-- docs/
+    +-- architecture/
+    +-- deployment/
+    +-- api/
+    +-- security/
+    +-- adr/
+```
+
+第一版建議使用 Modular Monolith，
+將 Management API、Session Manager、
+Policy Engine 等邏輯模組部署於同一後端程式。
+
+不需要在 MVP 階段將每個邏輯模組
+都拆成獨立微服務。
+
+Resource Gateway、Enterprise Connector、
+Media Server 與 Network Control Plane
+則應保留清楚的執行及安全邊界。
+
+---
+
+## 22. 開發路線圖
+
+### Phase 0：核心技術 PoC
+
+目標：
+
+確認嵌入式 Overlay 可以同時承載
+安全資源存取與即時媒體傳輸。
+
+#### PoC A：企業資源存取
+
+- Go + tsnet。
+- Headscale。
+- 兩台不同網路環境的電腦。
+- Resource Gateway。
+- 最小 Enterprise Connector。
+- 指定唯讀 HTTP API。
+- 臨時節點註冊。
+- 工作階段授權。
+- 節點身分綁定。
+- 存取撤銷。
+
+通過條件：
+
+- 不要求安裝獨立 VPN。
+- 一般操作不要求管理員權限。
+- 不建立通用系統 VPN 路由。
+- 只能存取指定資源。
+- 無法存取其他企業內網設備。
+- 撤銷工作階段後無法繼續存取。
+
+#### PoC B：即時媒體傳輸
+
+- tsnet。
+- Pion WebRTC。
+- Custom ICE Transport。
+- LiveKit SFU。
+- 語音與測試視訊 Track。
+- Direct Connection。
+- DERP Relay。
+- Reconnection。
+
+通過條件：
+
+- 媒體可經 Overlay 傳輸。
+- 客戶端無須系統級 VPN。
+- 不產生未授權的公網媒體連線。
+- Direct 與 Relay 模式均可運作。
+- 可以取得連線品質統計。
+- 確認 SDK 修改範圍及跨平台可行性。
+
+Phase 0 完成後，
+才決定正式媒體引擎及 SDK 選型。
+
+---
+
+### Phase 1：安全協作 MVP
+
+目標：
+
+提供可實際操作的企業安全協作產品。
+
+功能：
+
+- Windows Desktop App。
+- Headscale Mode。
+- 企業員工與訪客身分。
+- Workspace。
+- 邀請與工作階段管理。
+- Resource Gateway。
+- Enterprise Connector。
+- 唯讀企業資源。
+- 2–4 人語音會議。
+- 單人螢幕分享。
+- 基本攝影機視訊。
+- 存取撤銷。
+- 基本管理後台。
+- 安全稽核。
+
+優先完成完整的授權與撤銷閉環，
+而不是先堆疊大量會議功能。
+
+---
+
+### Phase 2：企業整合與多人協作
+
+功能：
+
+- BYO Tailscale。
+- 企業 OIDC / SAML SSO。
+- 完整 RBAC / ABAC。
+- 多方視訊。
+- 5–30 人會議。
+- 私有 AI 服務整合。
+- 知識庫整合。
+- 文件系統整合。
+- 資源核准工作流程。
+- 自適應頻寬。
+- 企業級 Audit Log。
+- 私有 Relay 管理。
+- E2EE 相容性驗證與整合。
+
+---
+
+### Phase 3：跨平台與商用化
+
+功能：
+
+- Linux Desktop App。
+- Wayland / X11 相容性。
+- GPU 硬體編解碼。
+- 多 Connector 部署。
+- 自動更新。
+- Code Signing。
+- 企業部署工具。
+- 高可用部署。
+- 監控及告警整合。
+- 第三方 Connector SDK。
+- 商業授權管理。
+- 系統備份與災難復原。
+- 第三方資安測試。
+
+---
+
+### Phase 4：企業協作生態系
+
+可選擇性擴充：
+
+- AI Meeting Assistant。
+- 私有語音辨識。
+- 會議逐字稿。
+- 會議知識庫。
+- Enterprise RAG。
+- AI Agent Workspace。
+- 安全文件交換。
+- 企業工作流程整合。
+- 工單及專案管理。
+- 受控遠端技術支援。
+- 企業應用程式代理。
+- 資源整合 Marketplace。
+
+錄影、逐字稿與 AI 分析功能，
+必須遵守企業資料處理政策及媒體加密模式。
+
+---
+
+## 23. 驗收標準
+
+以下為建議的工程驗收目標，
+須透過 PoC 及實際企業環境測試校準。
+
+### 23.1 網路連線
+
+- 客戶端不需要獨立 VPN 安裝。
+- 一般應用執行不需要管理員權限。
+- 不修改系統預設路由。
+- 支援 Direct Connection。
+- 支援企業核准的 Relay Connection。
+- 支援網路中斷後重連。
+- 無未授權的媒體流量外洩。
+- 可診斷實際網路連線路徑。
+
+### 23.2 效能目標
+
+| 指標 | 初始驗收目標 |
+|---|---|
+| 已核准的首次工作階段建立 | P95 小於 10 秒 |
+| 一般網路下語音端到端延遲 | P95 小於 200 ms |
+| 一般網路下螢幕分享延遲 | P95 小於 500 ms |
+| Direct 路徑螢幕分享 | 1080p / 30 FPS |
+| 連續會議穩定性 | 8 小時 |
+| MVP 同時會議人數 | 2–4 人 |
+| 企業版單房間目標 | 30 人 |
+| 應用層權限撤銷 | 5 秒內拒絕新請求及中斷活躍連線 |
+
+首次工作階段建立時間不包含人工核准、
+首次下載、SSO 互動及作業系統權限提示。
+
+Relay 路徑須單獨定義效能及畫質目標。
+
+Overlay 節點控制平面的撤銷傳播時間
+與應用層撤銷時間必須分別測量。
+
+### 23.3 資安驗收
+
+- Guest 無法直接存取企業內部網段。
+- Guest 無法連線至其他 Guest。
+- Guest 無法使用未授權的 Resource ID。
+- Guest 無法擴大 Resource Action。
+- Guest 無法透過 Gateway 執行 SSRF。
+- 無法使用撤銷的 Session Token。
+- 無法以舊 Room Token 繞過會議移除。
+- 無法跨 Tenant 取得資源。
+- AuthKey 不出現在日誌與邀請連結中。
+- OAuth Secret 不下發至客戶端。
+- Connector 不接受未簽章請求。
+- 客戶端更新必須驗證簽章。
+
+### 23.4 測試環境矩陣
+
+- 一般家用 NAT。
+- CGNAT。
+- Symmetric NAT。
+- UDP 封鎖環境。
+- 企業 Proxy。
+- IPv4 / IPv6。
+- 高延遲網路。
+- 高封包遺失網路。
+- Wi-Fi 與行動網路切換。
+- 控制平面暫時離線。
+- Connector 當機。
+- SFU 當機。
+- Relay 不可用。
+- 權限撤銷與網路斷線同時發生。
+
+---
+
+## 24. 核心技術風險
+
+| 風險 | 等級 | 處理方式 |
+|---|---|---|
+| tsnet 與 WebRTC Transport 整合 | 高 | Phase 0 優先驗證 |
+| LiveKit SDK 注入自訂網路 | 高 | 驗證 API、版本及必要修改 |
+| 跨平台媒體擷取 | 高 | Windows 優先，Linux 後續 |
+| Gateway 成為通用內網代理 | 高 | Resource ID、Allowlist、SSRF 防護 |
+| BYO Tailnet 既有政策過寬 | 高 | 完整政策檢查，預設專屬網路 |
+| 工作階段撤銷不完整 | 高 | 應用層強制撤銷與節點移除 |
+| DERP 頻寬及延遲 | 中高 | 私有 Relay、自適應媒體 |
+| Tailscale / Headscale 版本相容性 | 中高 | 固定版本、相容性測試 |
+| E2EE 與 AI 分析互相衝突 | 中高 | 企業模式及資料處理政策 |
+| 第三方授權與商業條款 | 中高 | 正式發布前完成授權審查 |
+| 單機服務故障 | 中 | 備份、恢復與分離部署 |
+| 客戶端執行環境依賴 | 中 | 維護平台支援矩陣 |
+
+不得將任何未完成驗證的核心技術，
+直接列為已實現的產品能力。
+
+---
+
+## 25. 產品差異化
+
+| 能力 | 傳統視訊會議 | 傳統 VPN | 本平台 |
+|---|---|---|---|
+| 語音與視訊 | 支援 | 非主要功能 | 支援 |
+| 螢幕分享 | 支援 | 非主要功能 | 支援 |
+| 私有網路連線 | 非主要功能 | 支援 | 內嵌支援 |
+| 內部服務整合 | 有限 | 依其他應用 | 資源級整合 |
+| 免獨立 VPN 安裝 | 支援 | 通常否 | 設計目標 |
+| 訪客臨時網路身分 | 非主要功能 | 依產品而定 | 核心功能 |
+| 資源級授權 | 依產品而定 | 依產品而定 | 核心功能 |
+| 會議連動權限 | 依產品而定 | 非主要功能 | 核心功能 |
+| 企業自備控制平面 | 依產品而定 | 依產品而定 | 雙模式支援 |
+| 私有媒體轉發 | 依部署而定 | 非主要功能 | 支援 |
+| 私有 AI 整合 | 依產品而定 | 非主要功能 | 可擴充 |
+| 統一安全稽核 | 依產品而定 | 網路存取為主 | 協作與資源存取 |
+
+本產品的差異化不在於單純提供 VPN，
+也不在於單純提供視訊會議。
+
+而是將即時協作、應用程式內嵌網路、
+企業資源授權與工作階段管理整合成一致的產品體驗。
+
+---
+
+## 26. 最終架構決策
+
+### 保留的核心技術
+
+- WireGuard Overlay Network。
+- Tailscale Userspace Networking。
+- Headscale。
+- BYO Tailscale。
+- Ephemeral Node。
+- WebRTC。
+- LiveKit SFU。
+- Private DERP。
+- 雙控制平面抽象介面。
+
+### 新增的核心技術
+
+- Resource Gateway。
+- Enterprise Connector。
+- Collaboration Workspace。
+- Identity & Access Management。
+- Session Manager。
+- Policy Engine。
+- RBAC / ABAC。
+- Resource Registry。
+- 資源級授權。
+- 主動權限撤銷。
+- 應用程式層級 Zero Trust。
+
+### 明確不採用的設計
+
+- 預設讓訪客加入企業核心業務網路。
+- 開放整個企業內網網段。
+- 通用 TCP / UDP Port Forwarding。
+- 強制依賴系統級 VPN。
+- 第一版同時維護 Mesh 與 SFU。
+- 僅依靠 Ephemeral AuthKey 作為完整授權。
+- 假設 tsnet 等同系統級虛擬網卡。
+- 強制使用公共 DERP。
+- 未經核准直接修改企業原有 ACL。
+- 依賴永久訪客網路身分。
+- 未經測試承諾固定連線時間與伺服器容量。
+
+---
+
+## 27. 技術參考文件
+
+- Tailscale tsnet
+  https://tailscale.com/docs/features/tsnet
+
+- Tailscale Auth Keys
+  https://tailscale.com/docs/features/access-control/auth-keys
+
+- Tailscale Ephemeral Nodes
+  https://tailscale.com/docs/features/ephemeral-nodes
+
+- Tailscale OAuth Clients
+  https://tailscale.com/docs/features/oauth-clients
+
+- Tailscale Grants
+  https://tailscale.com/docs/features/access-control/grants/grants-explained
+
+- Headscale
+  https://headscale.net/
+
+- Headscale Reverse Proxy
+  https://headscale.net/stable/ref/integration/reverse-proxy/
+
+- Pion WebRTC
+  https://github.com/pion/webrtc
+
+- LiveKit Ports and Firewall
+  https://docs.livekit.io/transport/self-hosting/ports-firewall/
+
+- LiveKit Encryption
+  https://docs.livekit.io/transport/encryption/
+
+- Tauri
+  https://v2.tauri.app/
+
+- PipeWire
+  https://pipewire.org/
+
+正式開發前，應固定支援版本並確認所有 API、
+授權條款與跨元件相容性。
+
+---
+
+## 28. 結論
+
+企業私有網路安全協作平台的核心，
+是將網路安全能力內嵌至協作應用程式本身。
+
+透過：
+
+- Embedded WireGuard Networking。
+- Application-Level Zero Trust。
+- Ephemeral Network Identity。
+- Session-Based Authorization。
+- Resource Gateway。
+- Enterprise Connector。
+- Self-Hosted Collaboration Infrastructure。
+
+讓企業不必直接暴露內部系統，
+也不必要求外部合作夥伴自行安裝 VPN。
+
+使用者只需要開啟協作應用程式，
+即可在企業明確授權的範圍內完成：
+
+- 視訊會議。
+- 螢幕分享。
+- 文件協作。
+- 內部知識查詢。
+- 私有 AI 服務使用。
+- 指定企業應用程式操作。
+
+最終產品目標：
+
+> 將企業私有服務轉化為安全、可授權、
+> 可撤銷、可稽核的協作資源。
+
+> Connect to collaboration, not the entire network.
+
+連接的是協作服務，而不是整個企業內網。

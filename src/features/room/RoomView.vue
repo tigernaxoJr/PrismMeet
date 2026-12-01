@@ -1,8 +1,13 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import type { UnlistenFn } from "@tauri-apps/api/event";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import ResourcePanel from "@/features/resources/ResourcePanel.vue";
+import AudioSink from "@/features/room/AudioSink.vue";
+import DeviceMenu from "@/features/room/DeviceMenu.vue";
 import ParticipantTile from "@/features/room/ParticipantTile.vue";
+import VoiceBars from "@/features/room/VoiceBars.vue";
+import { useAudioLevels } from "@/features/room/useAudioLevels";
 import { useWebRtcMesh } from "@/features/room/useWebRtcMesh";
 import MIcon from "@/shared/MIcon.vue";
 import type { MIconName } from "@/shared/icons";
@@ -59,6 +64,8 @@ const now = ref(new Date());
 const chatScroller = ref<HTMLElement | null>(null);
 
 const rtc = useWebRtcMesh();
+const voice = useAudioLevels();
+const deviceMenu = ref<"audio" | "video" | null>(null);
 let unlisten: UnlistenFn | null = null;
 let clockTimer: ReturnType<typeof setInterval> | null = null;
 let toastTimer: ReturnType<typeof setTimeout> | null = null;
@@ -86,9 +93,21 @@ function peerName(peerId: string) {
   return peers.value.find((p) => p.peer_id === peerId)?.display_name ?? peerId.slice(0, 8);
 }
 
-function remoteMicOn(peerId: string) {
-  return rtc.remoteStreams.value[peerId]?.getAudioTracks().some((t) => t.readyState === "live") ?? false;
-}
+const selfLevel = computed(() => (rtc.isMicEnabled.value ? (voice.levels.value[props.session.peer_id] ?? 0) : 0));
+const selfSpeaking = computed(() => rtc.isMicEnabled.value && !!voice.speaking.value[props.session.peer_id]);
+
+// Meter my mic and every remote mic with one shared AudioContext.
+const meteredTracks = computed(() => {
+  void rtc.localVersion.value;
+  const tracks: Record<string, MediaStreamTrack | null> = {
+    [props.session.peer_id]: rtc.micStream.value?.getAudioTracks()[0] ?? null,
+  };
+  for (const [pid, m] of Object.entries(rtc.remoteMedia.value)) {
+    tracks[pid] = m.micOn ? (m.mic?.getAudioTracks()[0] ?? null) : null;
+  }
+  return tracks;
+});
+watch(meteredTracks, (tracks) => voice.sync(tracks), { immediate: true });
 
 function isLowQuality(peerId: string) {
   return rtc.peerQuality.value[peerId] === "low";
@@ -100,16 +119,30 @@ const tiles = computed(() => {
     peerId: props.session.peer_id,
     name: props.session.display_name,
     micOn: rtc.isMicEnabled.value,
+    speaking: selfSpeaking.value,
+    level: selfLevel.value,
+    video: rtc.cameraStream.value,
+    videoVersion: rtc.localVersion.value,
+    mirror: true,
     isSelf: true,
     lowQuality: false,
   };
-  const others = otherAdmittedPeerIds.value.map((pid) => ({
-    peerId: pid,
-    name: peerName(pid),
-    micOn: remoteMicOn(pid),
-    isSelf: false,
-    lowQuality: isLowQuality(pid),
-  }));
+  const others = otherAdmittedPeerIds.value.map((pid) => {
+    const media = rtc.remoteMedia.value[pid];
+    const micOn = media?.micOn ?? false;
+    return {
+      peerId: pid,
+      name: peerName(pid),
+      micOn,
+      speaking: micOn && !!voice.speaking.value[pid],
+      level: micOn ? (voice.levels.value[pid] ?? 0) : 0,
+      video: media?.cameraOn ? media.camera : null,
+      videoVersion: 0,
+      mirror: false,
+      isSelf: false,
+      lowQuality: isLowQuality(pid),
+    };
+  });
   return [self, ...others];
 });
 
@@ -124,9 +157,9 @@ const presentations = computed<Presentation[]>(() => {
       isLocal: true,
     });
   }
-  for (const [pid, stream] of Object.entries(rtc.remoteStreams.value)) {
-    if (stream.getVideoTracks().length > 0) {
-      list.push({ key: pid, peerId: pid, name: peerName(pid), stream, isLocal: false });
+  for (const [pid, media] of Object.entries(rtc.remoteMedia.value)) {
+    if (media.screen) {
+      list.push({ key: pid, peerId: pid, name: peerName(pid), stream: media.screen, isLocal: false });
     }
   }
   return list;
@@ -143,6 +176,47 @@ const stagePresentation = computed(() => {
   );
 });
 
+// ---------------------------------------------------------------- fullscreen presentation
+
+const stageEl = ref<HTMLElement | null>(null);
+const isFullscreen = ref(false);
+const fsControlsVisible = ref(true);
+let fsHideTimer: ReturnType<typeof setTimeout> | null = null;
+
+async function toggleFullscreen() {
+  try {
+    if (document.fullscreenElement) await document.exitFullscreen();
+    else await stageEl.value?.requestFullscreen();
+  } catch (err) {
+    showToast(`無法切換全螢幕：${String(err)}`, "error");
+  }
+}
+
+/** Mirror DOM fullscreen onto the native window so the stage covers the whole monitor. */
+async function onFullscreenChange() {
+  isFullscreen.value = document.fullscreenElement === stageEl.value && !!stageEl.value;
+  revealFsControls();
+  try {
+    await getCurrentWindow().setFullscreen(isFullscreen.value);
+  } catch {
+    // Running outside Tauri (plain browser) — DOM fullscreen alone is fine.
+  }
+}
+
+function revealFsControls() {
+  fsControlsVisible.value = true;
+  if (fsHideTimer) clearTimeout(fsHideTimer);
+  if (isFullscreen.value) fsHideTimer = setTimeout(() => (fsControlsVisible.value = false), 2500);
+}
+
+// Presenter stopped (or we switched away) while fullscreen: drop back to the room.
+watch(
+  () => stagePresentation.value?.key,
+  (key, prev) => {
+    if (isFullscreen.value && key !== prev) void document.exitFullscreen().catch(() => {});
+  },
+);
+
 const gridCols = computed(() => {
   const n = tiles.value.length;
   if (n <= 1) return 1;
@@ -151,8 +225,10 @@ const gridCols = computed(() => {
   return 4;
 });
 
-const remoteAudioEntries = computed(() =>
-  Object.entries(rtc.remoteStreams.value).filter(([, s]) => s.getAudioTracks().length > 0),
+const remoteAudioSinks = computed(() =>
+  Object.entries(rtc.remoteMedia.value).flatMap(([pid, m]) =>
+    m.audio.map((stream) => ({ key: `${pid}:${stream.id}`, stream })),
+  ),
 );
 
 const panelButtons = computed(
@@ -207,6 +283,12 @@ watch(
 );
 
 onMounted(async () => {
+  document.addEventListener("fullscreenchange", onFullscreenChange);
+  rtc.startDeviceWatch();
+  rtc.onSourceLost.value = (kind) => {
+    if (kind === "mic") showToast("麥克風已中斷連線，已自動關閉", "error");
+    if (kind === "camera") showToast("攝影機已中斷連線，已自動關閉", "error");
+  };
   clockTimer = setInterval(() => (now.value = new Date()), 10_000);
   unlisten = await roomApi.onRoomEvent((ev) => {
     switch (ev.event) {
@@ -276,6 +358,10 @@ onMounted(async () => {
 onUnmounted(() => {
   unlisten?.();
   rtc.closeAll();
+  voice.dispose();
+  document.removeEventListener("fullscreenchange", onFullscreenChange);
+  if (fsHideTimer) clearTimeout(fsHideTimer);
+  if (document.fullscreenElement) void document.exitFullscreen().catch(() => {});
   if (clockTimer) clearInterval(clockTimer);
   if (toastTimer) clearTimeout(toastTimer);
 });
@@ -324,8 +410,43 @@ async function toggleMic() {
   try {
     await rtc.toggleMic(otherAdmittedPeerIds.value);
   } catch (err) {
-    showToast(`麥克風開啟失敗：${String(err)}`, "error");
+    showToast(`麥克風開啟失敗：${mediaErrorText(err)}`, "error");
   }
+}
+
+async function toggleCamera() {
+  try {
+    await rtc.toggleCamera(otherAdmittedPeerIds.value);
+  } catch (err) {
+    showToast(`攝影機開啟失敗：${mediaErrorText(err)}`, "error");
+  }
+}
+
+function mediaErrorText(err: unknown) {
+  if (err instanceof DOMException) {
+    if (err.name === "NotAllowedError") return "未取得權限";
+    if (err.name === "NotFoundError") return "找不到裝置";
+    if (err.name === "NotReadableError") return "裝置正被其他程式使用";
+  }
+  return String(err);
+}
+
+async function selectDevice(kind: "mic" | "camera" | "speaker", deviceId: string) {
+  deviceMenu.value = null;
+  if (kind === "speaker") {
+    rtc.selectSpeaker(deviceId);
+    return;
+  }
+  try {
+    await rtc.selectDevice(kind, deviceId);
+  } catch (err) {
+    showToast(`切換${kind === "mic" ? "麥克風" : "攝影機"}失敗：${mediaErrorText(err)}`, "error");
+  }
+}
+
+function openDeviceMenu(kind: "audio" | "video") {
+  deviceMenu.value = deviceMenu.value === kind ? null : kind;
+  if (deviceMenu.value) void rtc.refreshDevices();
 }
 
 async function toggleScreenShare() {
@@ -400,15 +521,49 @@ async function leave() {
       <section class="min-w-0 flex-1">
         <!-- Spotlight layout: someone is presenting -->
         <div v-if="stagePresentation" class="flex h-full gap-3">
-          <div class="relative min-w-0 flex-1">
+          <div
+            ref="stageEl"
+            class="group/stage relative min-w-0 flex-1 bg-[#202124]"
+            :class="isFullscreen && !fsControlsVisible ? 'cursor-none' : ''"
+            @dblclick="!stagePresentation.isLocal && toggleFullscreen()"
+            @mousemove="isFullscreen && revealFsControls()"
+          >
             <ParticipantTile
               :key="stagePresentation.key"
+              :class="isFullscreen ? 'rounded-none!' : ''"
               :peer-id="stagePresentation.peerId"
               :name="stagePresentation.isLocal ? '你的簡報' : `${stagePresentation.name}（簡報）`"
               :video="stagePresentation.stream"
-              :mic-on="stagePresentation.isLocal ? rtc.isMicEnabled.value : remoteMicOn(stagePresentation.peerId)"
+              fit="contain"
+              hide-voice
+              :mic-on="true"
               :low-quality="!stagePresentation.isLocal && isLowQuality(stagePresentation.peerId)"
             />
+            <!-- Fullscreen toggle (remote presentations) -->
+            <button
+              v-if="!stagePresentation.isLocal"
+              type="button"
+              class="absolute bottom-3 right-3 flex h-10 w-10 items-center justify-center rounded-full bg-black/60 text-white transition-opacity hover:bg-black/80"
+              :class="
+                isFullscreen
+                  ? fsControlsVisible
+                    ? 'opacity-100'
+                    : 'pointer-events-none opacity-0'
+                  : 'opacity-0 focus-visible:opacity-100 group-hover/stage:opacity-100'
+              "
+              :title="isFullscreen ? '結束全螢幕 (Esc)' : '全螢幕（或按兩下畫面）'"
+              @click.stop="toggleFullscreen"
+            >
+              <MIcon :name="isFullscreen ? 'fullscreen_exit' : 'fullscreen'" />
+            </button>
+            <div
+              v-if="isFullscreen"
+              class="absolute left-1/2 top-4 -translate-x-1/2 rounded-full bg-black/60 px-4 py-2 text-sm text-white transition-opacity"
+              :class="fsControlsVisible ? 'opacity-100' : 'opacity-0'"
+            >
+              {{ stagePresentation.name }} 的簡報 · 按 Esc 結束全螢幕
+            </div>
+
             <div
               v-if="stagePresentation.isLocal"
               class="absolute inset-x-0 top-0 flex items-center justify-center p-3"
@@ -441,19 +596,14 @@ async function leave() {
                 :peer-id="p.peerId"
                 :name="p.isLocal ? '你的簡報' : `${p.name}（簡報）`"
                 :video="p.stream"
+                fit="contain"
+                hide-voice
                 :mic-on="true"
                 compact
               />
             </button>
             <div v-for="t in tiles" :key="t.peerId" class="aspect-video w-full shrink-0">
-              <ParticipantTile
-                :peer-id="t.peerId"
-                :name="t.name"
-                :mic-on="t.micOn"
-                :is-self="t.isSelf"
-                :low-quality="t.lowQuality"
-                compact
-              />
+              <ParticipantTile v-bind="t" compact />
             </div>
           </div>
         </div>
@@ -467,11 +617,7 @@ async function leave() {
           <ParticipantTile
             v-for="t in tiles"
             :key="t.peerId"
-            :peer-id="t.peerId"
-            :name="t.name"
-            :mic-on="t.micOn"
-            :is-self="t.isSelf"
-            :low-quality="t.lowQuality"
+            v-bind="t"
             :compact="tiles.length > 4"
           />
         </div>
@@ -611,7 +757,8 @@ async function leave() {
                 <MIcon name="signal_low" :size="16" />
               </span>
               <span class="text-[#5f6368]" :title="t.micOn ? '麥克風開啟' : '麥克風關閉'">
-                <MIcon :name="t.micOn ? 'mic' : 'mic_off'" :size="18" />
+                <VoiceBars v-if="t.micOn" :level="t.level" :active="t.speaking" size="sm" tone="light" />
+                <MIcon v-else name="mic_off" :size="18" />
               </span>
               <button
                 v-if="isHost && !t.isSelf"
@@ -735,19 +882,63 @@ async function leave() {
       </div>
 
       <div class="col-start-2 flex items-center gap-2 sm:gap-3">
-        <button
-          type="button"
-          class="flex h-12 w-12 items-center justify-center rounded-full transition"
-          :class="
-            rtc.isMicEnabled.value
-              ? 'bg-[#3c4043] text-white hover:bg-[#4a4e51]'
-              : 'bg-[#f9dedc] text-[#410e0b] hover:bg-[#f6cdc9]'
-          "
-          :title="rtc.isMicEnabled.value ? '關閉麥克風' : '開啟麥克風'"
-          @click="toggleMic"
-        >
-          <MIcon :name="rtc.isMicEnabled.value ? 'mic' : 'mic_off'" />
-        </button>
+        <!-- Mic: device caret + toggle -->
+        <div class="flex items-center rounded-full bg-[#333537]">
+          <button
+            type="button"
+            class="flex h-12 w-8 items-center justify-center rounded-l-full pl-1 text-[#e8eaed] hover:bg-white/10"
+            :class="deviceMenu === 'audio' ? 'bg-white/10' : ''"
+            title="音訊設定"
+            @click="openDeviceMenu('audio')"
+          >
+            <MIcon name="expand_less" :size="20" />
+          </button>
+          <button
+            type="button"
+            class="relative flex h-12 w-12 items-center justify-center rounded-full transition-[background-color,box-shadow] duration-100"
+            :class="
+              rtc.isMicEnabled.value
+                ? 'bg-[#3c4043] text-white hover:bg-[#4a4e51]'
+                : 'bg-[#f9dedc] text-[#410e0b] hover:bg-[#f6cdc9]'
+            "
+            :style="
+              selfSpeaking
+                ? { boxShadow: `0 0 0 ${(2 + selfLevel * 5).toFixed(1)}px rgba(138,180,248,.55)` }
+                : undefined
+            "
+            :title="rtc.isMicEnabled.value ? '關閉麥克風' : '開啟麥克風'"
+            @click="toggleMic"
+          >
+            <MIcon :name="rtc.isMicEnabled.value ? 'mic' : 'mic_off'" />
+          </button>
+        </div>
+
+        <!-- Camera: device caret + toggle -->
+        <div class="flex items-center rounded-full bg-[#333537]">
+          <button
+            type="button"
+            class="flex h-12 w-8 items-center justify-center rounded-l-full pl-1 text-[#e8eaed] hover:bg-white/10"
+            :class="deviceMenu === 'video' ? 'bg-white/10' : ''"
+            title="視訊設定"
+            @click="openDeviceMenu('video')"
+          >
+            <MIcon name="expand_less" :size="20" />
+          </button>
+          <button
+            type="button"
+            class="flex h-12 w-12 items-center justify-center rounded-full transition"
+            :class="
+              rtc.isCameraEnabled.value
+                ? 'bg-[#3c4043] text-white hover:bg-[#4a4e51]'
+                : 'bg-[#f9dedc] text-[#410e0b] hover:bg-[#f6cdc9]'
+            "
+            :title="rtc.isCameraEnabled.value ? '關閉攝影機' : '開啟攝影機'"
+            @click="toggleCamera"
+          >
+            <MIcon :name="rtc.isCameraEnabled.value ? 'videocam' : 'videocam_off'" />
+          </button>
+        </div>
+
         <button
           type="button"
           class="flex h-12 w-12 items-center justify-center rounded-full transition"
@@ -802,13 +993,25 @@ async function leave() {
       </div>
     </footer>
 
-    <!-- Hidden audio sinks for every remote stream (tiles' <video> are always muted) -->
-    <audio
-      v-for="[pid, stream] in remoteAudioEntries"
-      :key="`audio-${pid}`"
-      autoplay
-      class="hidden"
-      :srcObject="stream"
+    <!-- Hidden audio sinks for every remote audio stream (tiles' <video> are always muted) -->
+    <AudioSink
+      v-for="a in remoteAudioSinks"
+      :key="a.key"
+      :stream="a.stream"
+      :sink-id="rtc.prefs.value.speaker"
+    />
+
+    <DeviceMenu
+      v-if="deviceMenu"
+      :kind="deviceMenu"
+      :audio-inputs="rtc.audioInputs.value"
+      :audio-outputs="rtc.audioOutputs.value"
+      :video-inputs="rtc.videoInputs.value"
+      :selected="rtc.prefs.value"
+      :mic-on="rtc.isMicEnabled.value"
+      :mic-level="selfLevel"
+      @select="selectDevice"
+      @close="deviceMenu = null"
     />
 
     <!-- Admit request popup (host) -->

@@ -1,23 +1,41 @@
 <script setup lang="ts">
 import { computed } from "vue";
 import MIcon from "@/shared/MIcon.vue";
+import VoiceBars from "@/features/room/VoiceBars.vue";
 import { avatarColor, initials } from "@/shared/avatar";
 
-const props = defineProps<{
-  peerId: string;
-  name: string;
-  /** Video to render in the tile (always muted; audio is played by hidden <audio> elements). */
-  video?: MediaStream | null;
-  micOn: boolean;
-  isSelf?: boolean;
-  lowQuality?: boolean;
-  compact?: boolean;
-  /** Shown over the video, e.g. "正在簡報". */
-  badge?: string | null;
-}>();
+const props = withDefaults(
+  defineProps<{
+    peerId: string;
+    name: string;
+    /** Video to render in the tile (always muted; audio is played by hidden <audio> sinks). */
+    video?: MediaStream | null;
+    /** Change to force the <video> to re-attach after an in-place track swap. */
+    videoVersion?: number;
+    fit?: "cover" | "contain";
+    mirror?: boolean;
+    micOn: boolean;
+    speaking?: boolean;
+    level?: number;
+    isSelf?: boolean;
+    lowQuality?: boolean;
+    compact?: boolean;
+    /** Hide the voice indicator (e.g. for a presentation tile). */
+    hideVoice?: boolean;
+  }>(),
+  { video: null, videoVersion: 0, fit: "cover", level: 0 },
+);
 
 const color = computed(() => avatarColor(props.peerId));
-const avatarSize = computed(() => (props.compact ? "h-14 w-14 text-2xl" : "h-24 w-24 text-4xl lg:h-32 lg:w-32 lg:text-5xl"));
+const avatarSize = computed(() =>
+  props.compact ? "h-14 w-14 text-2xl" : "h-24 w-24 text-4xl lg:h-32 lg:w-32 lg:text-5xl",
+);
+/** Soft halo around the avatar that breathes with the voice level. */
+const halo = computed(() => {
+  if (!props.speaking) return "0 0 0 0 rgba(138,180,248,0)";
+  const spread = (props.compact ? 4 : 8) + props.level * (props.compact ? 10 : 22);
+  return `0 0 0 ${spread.toFixed(1)}px rgba(138,180,248,.28)`;
+});
 </script>
 
 <template>
@@ -31,22 +49,30 @@ const avatarSize = computed(() => (props.compact ? "h-14 w-14 text-2xl" : "h-24 
   >
     <video
       v-if="video"
+      :key="videoVersion"
       autoplay
       playsinline
       muted
-      class="h-full w-full object-contain"
+      class="h-full w-full"
+      :class="[fit === 'cover' ? 'object-cover' : 'object-contain', mirror ? '-scale-x-100' : '']"
       :srcObject="video"
     />
     <div
       v-else
-      class="flex select-none items-center justify-center rounded-full font-medium text-white"
+      class="flex select-none items-center justify-center rounded-full font-medium text-white transition-shadow duration-100 ease-out"
       :class="avatarSize"
-      :style="{ background: color }"
+      :style="{ background: color, boxShadow: halo }"
     >
       {{ initials(name) }}
     </div>
 
-    <!-- mic state (top-right) -->
+    <!-- speaking outline -->
+    <div
+      class="pointer-events-none absolute inset-0 rounded-xl ring-inset transition-[box-shadow] duration-150"
+      :class="speaking ? 'ring-[3px] ring-[#8ab4f8]' : 'ring-0'"
+    />
+
+    <!-- status (top-right) -->
     <div class="absolute right-2 top-2 flex items-center gap-1.5">
       <span
         v-if="lowQuality"
@@ -56,21 +82,17 @@ const avatarSize = computed(() => (props.compact ? "h-14 w-14 text-2xl" : "h-24 
         <MIcon name="signal_low" :size="12" />
         省頻寬
       </span>
-      <span
-        v-if="!micOn"
-        class="flex h-6 w-6 items-center justify-center rounded-full bg-black/55 text-white"
-        title="麥克風已關閉"
-      >
-        <MIcon name="mic_off" :size="15" />
-      </span>
+      <template v-if="!hideVoice">
+        <span
+          v-if="!micOn"
+          class="flex h-6 w-6 items-center justify-center rounded-full bg-black/55 text-white"
+          title="麥克風已關閉"
+        >
+          <MIcon name="mic_off" :size="15" />
+        </span>
+        <VoiceBars v-else :level="level" :active="speaking" :size="compact ? 'sm' : 'md'" />
+      </template>
     </div>
-
-    <span
-      v-if="badge"
-      class="absolute left-3 top-3 rounded-md bg-black/60 px-2 py-1 text-xs text-white"
-    >
-      {{ badge }}
-    </span>
 
     <!-- name (bottom-left) -->
     <span

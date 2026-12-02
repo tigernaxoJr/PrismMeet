@@ -5,6 +5,8 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import ResourcePanel from "@/features/resources/ResourcePanel.vue";
 import AudioSink from "@/features/room/AudioSink.vue";
 import DeviceMenu from "@/features/room/DeviceMenu.vue";
+import NativeSourcePicker from "@/features/room/NativeSourcePicker.vue";
+import { nativeShareSupport, screenCaptureMode } from "@/features/room/screenCapturePref";
 import ParticipantTile from "@/features/room/ParticipantTile.vue";
 import VoiceBars from "@/features/room/VoiceBars.vue";
 import { useAudioLevels } from "@/features/room/useAudioLevels";
@@ -14,6 +16,8 @@ import type { MIconName } from "@/shared/icons";
 import { avatarColor, initials } from "@/shared/avatar";
 import {
   roomApi,
+  type NativeShareSupport,
+  type NativeSource,
   type PeerSummary,
   type ResourceDescriptor,
   type RoomSessionInfo,
@@ -44,7 +48,8 @@ interface Presentation {
   key: string;
   peerId: string;
   name: string;
-  stream: MediaStream;
+  /** Null for my own native share: its frames never enter the WebView, so there is no preview. */
+  stream: MediaStream | null;
   isLocal: boolean;
 }
 
@@ -148,7 +153,7 @@ const tiles = computed(() => {
 
 const presentations = computed<Presentation[]>(() => {
   const list: Presentation[] = [];
-  if (rtc.localStream.value) {
+  if (rtc.isPresenting.value) {
     list.push({
       key: "local",
       peerId: props.session.peer_id,
@@ -267,15 +272,15 @@ watch(
 // presenter and offer to mute the mic / suggest headphones. Shown once per presentation.
 const echoHintDismissed = ref(false);
 watch(
-  () => rtc.localStream.value,
-  (stream) => {
-    if (stream) echoHintDismissed.value = false;
+  () => rtc.isPresenting.value,
+  (presenting) => {
+    if (presenting) echoHintDismissed.value = false;
   },
 );
 const showEchoHint = computed(
   () =>
     !echoHintDismissed.value &&
-    !!rtc.localStream.value &&
+    rtc.isPresenting.value &&
     rtc.screenAudioMode.value !== "none" &&
     !!rtc.micStream.value,
 );
@@ -315,9 +320,10 @@ watch(
 onMounted(async () => {
   document.addEventListener("fullscreenchange", onFullscreenChange);
   rtc.startDeviceWatch();
-  rtc.onSourceLost.value = (kind) => {
+  rtc.onSourceLost.value = (kind, reason) => {
     if (kind === "mic") showToast("麥克風已中斷連線，已自動關閉", "error");
     if (kind === "camera") showToast("攝影機已中斷連線，已自動關閉", "error");
+    if (kind === "screen" && reason) showToast(`簡報已停止：${reason}`, "error");
   };
   clockTimer = setInterval(() => (now.value = new Date()), 10_000);
   unlisten = await roomApi.onRoomEvent((ev) => {
@@ -477,20 +483,83 @@ async function selectDevice(kind: "mic" | "camera" | "speaker", deviceId: string
 function openDeviceMenu(kind: "audio" | "video") {
   deviceMenu.value = deviceMenu.value === kind ? null : kind;
   if (deviceMenu.value) void rtc.refreshDevices();
+  if (deviceMenu.value === "video" && !nativeSupport.value) {
+    void nativeShareSupport().then((s) => (nativeSupport.value = s));
+  }
 }
 
-async function toggleScreenShare() {
-  if (rtc.localStream.value) {
-    await rtc.stopScreenShare();
-    return;
-  }
+/** My own native share has no in-app preview (its frames never enter the WebView). */
+const localPresentationName = computed(() => {
+  const native = rtc.nativeScreen.value;
+  if (!native) return "你的簡報";
+  const size = native.width ? `，${native.width}×${native.height}` : "";
+  return `你的簡報（原生擷取：${native.label}${size}，為節省效能不顯示預覽）`;
+});
+
+// ---------------------------------------------------------------- screen share (two paths)
+
+const nativeSupport = ref<NativeShareSupport | null>(null);
+const showNativePicker = ref(false);
+/** Native capture couldn't be used; the user decides whether to use the system path instead. */
+const nativeFallback = ref<string | null>(null);
+const startingShare = ref(false);
+
+function setCaptureMode(mode: "system" | "native") {
+  screenCaptureMode.value = mode;
+  if (mode === "native") void nativeShareSupport().then((s) => (nativeSupport.value = s));
+}
+
+async function startSystemShare() {
   try {
     await rtc.publishScreenShare(otherAdmittedPeerIds.value);
   } catch (err) {
-    // User cancelled the picker or permission denied.
-    if (!(err instanceof DOMException && err.name === "NotAllowedError")) {
+    if (err instanceof DOMException && err.name === "NotAllowedError") {
+      showToast("未開始螢幕分享：可能已取消選擇或未授予螢幕錄製權限。", "error");
+    } else {
       showToast(`螢幕分享失敗：${String(err)}`, "error");
     }
+  }
+}
+
+async function startNativeShare(source: { kind: NativeSource["kind"]; id: string | null; label: string }) {
+  showNativePicker.value = false;
+  startingShare.value = true;
+  try {
+    await rtc.publishNativeScreenShare(otherAdmittedPeerIds.value, source);
+  } catch (err) {
+    nativeFallback.value = String(err).replace(/^Error:\s*/, "");
+  } finally {
+    startingShare.value = false;
+  }
+}
+
+/** Fallback dialog button: this click is the user gesture getDisplayMedia needs. */
+async function useSystemShareOnce() {
+  nativeFallback.value = null;
+  await startSystemShare();
+}
+
+async function toggleScreenShare() {
+  if (rtc.isPresenting.value) {
+    await rtc.stopScreenShare();
+    return;
+  }
+  if (startingShare.value) return;
+  if (screenCaptureMode.value === "system") {
+    await startSystemShare();
+    return;
+  }
+  const support = await nativeShareSupport();
+  nativeSupport.value = support;
+  if (!support.supported) {
+    nativeFallback.value = support.reason ?? "此平台不支援原生擷取";
+    return;
+  }
+  if (support.system_picker) {
+    // macOS: the OS content-sharing picker chooses the source.
+    await startNativeShare({ kind: "screen", id: null, label: "螢幕" });
+  } else {
+    showNativePicker.value = true;
   }
 }
 
@@ -562,7 +631,7 @@ async function leave() {
               :key="stagePresentation.key"
               :class="isFullscreen ? 'rounded-none!' : ''"
               :peer-id="stagePresentation.peerId"
-              :name="stagePresentation.isLocal ? '你的簡報' : `${stagePresentation.name}（簡報）`"
+              :name="stagePresentation.isLocal ? localPresentationName : `${stagePresentation.name}（簡報）`"
               :video="stagePresentation.stream"
               fit="contain"
               hide-voice
@@ -905,7 +974,7 @@ async function leave() {
     <!-- Bottom control bar -->
     <footer class="grid h-20 shrink-0 grid-cols-[1fr_auto_1fr] items-center px-5">
       <div class="hidden min-w-0 items-center gap-2 truncate text-sm text-[#bdc1c6] md:flex">
-        <template v-if="rtc.localStream.value">
+        <template v-if="rtc.isPresenting.value">
           <MIcon name="present" :size="18" class="text-[#8ab4f8]" />
           你正在簡報
           <span
@@ -991,14 +1060,15 @@ async function leave() {
           type="button"
           class="flex h-12 w-12 items-center justify-center rounded-full transition"
           :class="
-            rtc.localStream.value
+            rtc.isPresenting.value
               ? 'bg-[#8ab4f8] text-[#202124] hover:bg-[#aecbfa]'
               : 'bg-[#3c4043] text-white hover:bg-[#4a4e51]'
           "
-          :title="rtc.localStream.value ? '停止簡報' : '分享螢幕'"
+          :title="rtc.isPresenting.value ? '停止簡報' : '分享螢幕'"
+          :disabled="startingShare"
           @click="toggleScreenShare"
         >
-          <MIcon :name="rtc.localStream.value ? 'stop_present' : 'present'" />
+          <MIcon :name="rtc.isPresenting.value ? 'stop_present' : 'present'" />
         </button>
         <button
           v-if="session.ticket"
@@ -1058,9 +1128,52 @@ async function leave() {
       :selected="rtc.prefs.value"
       :mic-on="rtc.isMicEnabled.value"
       :mic-level="selfLevel"
+      :capture-mode="screenCaptureMode"
+      :native-support="nativeSupport"
+      :presenting="rtc.isPresenting.value"
       @select="selectDevice"
+      @capture-mode="setCaptureMode"
       @close="deviceMenu = null"
     />
+
+    <NativeSourcePicker
+      v-if="showNativePicker"
+      @pick="(s, label) => startNativeShare({ kind: s.kind, id: s.id, label })"
+      @cancel="showNativePicker = false"
+      @failed="(reason) => { showNativePicker = false; nativeFallback = reason; }"
+    />
+
+    <!-- Native capture unavailable: explain and let the user choose -->
+    <div
+      v-if="nativeFallback"
+      class="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
+      @click.self="nativeFallback = null"
+    >
+      <div
+        class="w-[min(440px,100%)] rounded-2xl bg-white p-6 text-sm text-[#3c4043] shadow-2xl"
+        role="alertdialog"
+        aria-modal="true"
+        aria-labelledby="native-fallback-title"
+      >
+        <h2 id="native-fallback-title" class="text-lg text-[#202124]">無法使用原生擷取</h2>
+        <p class="mt-3 leading-relaxed">{{ nativeFallback }}</p>
+        <p class="mt-3 leading-relaxed text-[#5f6368]">
+          要改用「系統預設」方式分享這一次嗎？設定不會變更，下次仍會先嘗試原生擷取。
+        </p>
+        <div class="mt-5 flex justify-end gap-2 font-medium">
+          <button type="button" class="rounded-full px-4 py-2 text-[#1a73e8] hover:bg-[#1a73e8]/10" @click="nativeFallback = null">
+            取消
+          </button>
+          <button
+            type="button"
+            class="rounded-full bg-[#1a73e8] px-4 py-2 text-white hover:bg-[#1967d2]"
+            @click="useSystemShareOnce"
+          >
+            改用系統預設分享
+          </button>
+        </div>
+      </div>
+    </div>
 
     <!-- Admit request popup (host) -->
     <div

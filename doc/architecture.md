@@ -95,7 +95,7 @@ sequenceDiagram
 | **P2P 網路引擎** | **`iroh`** (純 Rust) | NAT 穿透打洞、QUIC 多工串流、端對端加密、公鑰身分驗證、自動 Relay 備援 |
 | **微型資源代理** | **Rust (`reqwest`, `tokio`)** | 跑在 Room Master 內，依白名單代呼內部 AI/RAG API 或讀取授權檔案流，內建 `CancellationToken` 即時中斷 |
 | **前端介面** | **Vue 3 + TypeScript** | 房間介面、權限開關、AI 對話面板、浮水印 PDF 檢視器 |
-| **音視訊擷取與渲染** | **全 Rust 原生擷取 (`meetp2p-capture`) + WebCodecs** | Windows (WGC + WASAPI Process Loopback)、macOS (ScreenCaptureKit)、Linux (PipeWire) 精準擷取「全螢幕」或「指定程式影像＋獨立音訊」；接收端由 WebView 內建 **WebCodecs (`VideoDecoder`)** 硬體解碼渲染，不傳未壓縮像素過 IPC |
+| **音視訊擷取與渲染** | **雙軌：WebView `getDisplayMedia()`（系統預設）／ Rust 原生擷取 + 原生 libwebrtc（`meetp2p-native-share`）** | 使用者在設定中選擇。原生路徑：Windows 以 WGC 擷取，macOS 以 ScreenCaptureKit 系統選擇器擷取（僅完成建置設計，未實測）；影格在原生端直接送入 libwebrtc 編碼與傳送，未壓縮像素不經過 IPC。系統音訊用 WASAPI Process Loopback 排除本程式的播放。詳見 [native-screen-share.md](native-screen-share.md) |
 
 > **零外部依賴**：不需要 Go、不需要 Headscale、不需要 LiveKit Server、不需要 PostgreSQL、不需要 Docker。
 

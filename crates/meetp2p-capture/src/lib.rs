@@ -118,18 +118,8 @@ pub fn list_targets() -> Result<CaptureTargetList, CaptureError> {
 
 /// Start a native capture session for the selected monitor or application window (+ optional audio).
 pub fn start_capture(selection: CaptureSelection) -> Result<CaptureSession, CaptureError> {
-    let cancel = CancellationToken::new();
-    let (_tx, rx) = mpsc::channel(64);
-
-    // ponytail: real frame/audio producers (Windows WGC + WASAPI Process Loopback,
-    // macOS ScreenCaptureKit, Linux PipeWire) will push MediaPacket into `_tx` in the next step.
-    tracing::info!(?selection, "native capture session initialized");
-
-    Ok(CaptureSession {
-        selection,
-        cancel,
-        packets: rx,
-    })
+    let _ = selection;
+    Err(CaptureError::UnsupportedPlatform("native video capture is not implemented"))
 }
 
 #[cfg(test)]
@@ -144,13 +134,12 @@ mod tests {
     }
 
     #[test]
-    fn start_and_stop_capture_session() {
-        let session = start_capture(CaptureSelection::Window {
+    fn unimplemented_capture_returns_error() {
+        let result = start_capture(CaptureSelection::Window {
             id: "hwnd-1".into(),
             pid: 1234,
             include_app_audio: true,
-        })
-        .expect("start_capture");
-        session.stop();
+        });
+        assert!(matches!(result, Err(CaptureError::UnsupportedPlatform(_))));
     }
 }

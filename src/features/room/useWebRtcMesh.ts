@@ -1,5 +1,6 @@
 import { computed, ref, shallowRef } from "vue";
-import { roomApi } from "@/shared/tauri";
+import { nativeShareApi, roomApi, type NativeShareEvent, type NativeSourceKind } from "@/shared/tauri";
+import { nativeShareSupport } from "@/features/room/screenCapturePref";
 import {
   nativeSystemAudioSupport,
   startNativeSystemAudio,
@@ -17,6 +18,38 @@ const ICE_SERVERS: RTCIceServer[] = [
   { urls: "stun:stun.l.google.com:19302" },
   { urls: "stun:stun.cloudflare.com:3478" },
 ];
+const ICE_URLS = ICE_SERVERS.flatMap((s) => (Array.isArray(s.urls) ? s.urls : [s.urls]));
+
+/** Stream ids of native (Rust/libwebrtc) screen shares start with this. */
+const NATIVE_STREAM_PREFIX = "native-screen-";
+
+/** A screen share captured and sent by the native libwebrtc stack (no frames in the WebView). */
+export interface NativeScreenShare {
+  streamId: string;
+  hasAudio: boolean;
+  kind: NativeSourceKind;
+  label: string;
+  width: number;
+  height: number;
+}
+
+/**
+ * Signal payload for the separate native screen-share connection. The presenter's native side
+ * is always the offerer (`from: "sender"`); viewers answer with an ordinary RTCPeerConnection.
+ */
+interface NativeScreenSignal {
+  from: "sender" | "viewer";
+  sdp?: RTCSessionDescriptionInit;
+  candidate?: RTCIceCandidateInit;
+}
+
+interface ScreenReceiver {
+  pc: RTCPeerConnection;
+  /** Candidates that arrived while the offer was still being applied. */
+  pending: RTCIceCandidateInit[];
+  ready: boolean;
+  streamIds: Set<string>;
+}
 
 const DEVICE_PREF_KEY = "meetp2p.devices";
 
@@ -95,6 +128,15 @@ export function useWebRtcMesh() {
   /** Why screen-share audio is missing or degraded, for the UI. */
   const screenAudioNote = ref<string | null>(null);
   let nativeAudio: NativeSystemAudio | null = null;
+  /** Presenter side of a native share. */
+  const nativeScreen = shallowRef<NativeScreenShare | null>(null);
+  /** Viewers the native share has sent (or is sending) an offer to. */
+  const nativeOffered = new Set<string>();
+  /** Local candidates held until that viewer's offer has gone out, so order is preserved. */
+  const nativeOutbox = new Map<string, Record<string, unknown>[]>();
+  const nativeRetries = new Map<string, number>();
+  /** Viewer side: one receive-only connection per presenter using the native path. */
+  const screenRecv = new Map<string, ScreenReceiver>();
   /** Bumped whenever a local stream's tracks are swapped in place. */
   const localVersion = ref(0);
 
@@ -113,6 +155,8 @@ export function useWebRtcMesh() {
 
   const isMicEnabled = computed(() => micStream.value !== null);
   const isCameraEnabled = computed(() => cameraStream.value !== null);
+  /** Presenting through either path. */
+  const isPresenting = computed(() => screenStream.value !== null || nativeScreen.value !== null);
   /** Back-compat alias: the screen-share stream. */
   const localStream = screenStream;
 
@@ -183,7 +227,7 @@ export function useWebRtcMesh() {
     return {
       mic: micStream.value?.id ?? null,
       camera: cameraStream.value?.id ?? null,
-      screen: screenStream.value?.id ?? null,
+      screen: screenStream.value?.id ?? nativeScreen.value?.streamId ?? null,
     };
   }
 
@@ -199,6 +243,28 @@ export function useWebRtcMesh() {
     }
   }
 
+  /** Registers an incoming track (from the mesh or a native-share connection); returns its stream id. */
+  function attachRemoteTrack(peerId: string, e: RTCTrackEvent): string {
+    let byId = remoteRaw.get(peerId);
+    if (!byId) {
+      byId = new Map();
+      remoteRaw.set(peerId, byId);
+    }
+    const stream = e.streams[0] ?? byId.get("_default") ?? new MediaStream();
+    const sid = e.streams[0]?.id ?? "_default";
+    if (!e.streams[0] && !stream.getTracks().includes(e.track)) stream.addTrack(e.track);
+    if (!byId.has(sid)) {
+      byId.set(sid, stream);
+      stream.addEventListener("addtrack", bumpRemote);
+      stream.addEventListener("removetrack", bumpRemote);
+    }
+    e.track.addEventListener("ended", bumpRemote);
+    e.track.addEventListener("mute", bumpRemote);
+    e.track.addEventListener("unmute", bumpRemote);
+    bumpRemote();
+    return sid;
+  }
+
   function ensureConnection(peerId: string): RTCPeerConnection {
     const existing = peers.get(peerId);
     if (existing) return existing;
@@ -211,25 +277,7 @@ export function useWebRtcMesh() {
       }
     };
 
-    pc.ontrack = (e) => {
-      let byId = remoteRaw.get(peerId);
-      if (!byId) {
-        byId = new Map();
-        remoteRaw.set(peerId, byId);
-      }
-      const stream = e.streams[0] ?? byId.get("_default") ?? new MediaStream();
-      const sid = e.streams[0]?.id ?? "_default";
-      if (!e.streams[0] && !stream.getTracks().includes(e.track)) stream.addTrack(e.track);
-      if (!byId.has(sid)) {
-        byId.set(sid, stream);
-        stream.addEventListener("addtrack", bumpRemote);
-        stream.addEventListener("removetrack", bumpRemote);
-      }
-      e.track.addEventListener("ended", bumpRemote);
-      e.track.addEventListener("mute", bumpRemote);
-      e.track.addEventListener("unmute", bumpRemote);
-      bumpRemote();
-    };
+    pc.ontrack = (e) => attachRemoteTrack(peerId, e);
 
     for (const stream of activeLocalStreams()) {
       for (const track of stream.getTracks()) {
@@ -430,7 +478,7 @@ export function useWebRtcMesh() {
   }
 
   /** Track ended underneath us (device unplugged / revoked): turn the source off. */
-  const onSourceLost = shallowRef<((kind: PublishKind) => void) | null>(null);
+  const onSourceLost = shallowRef<((kind: PublishKind, reason?: string) => void) | null>(null);
 
   function watchEnded(track: MediaStreamTrack, kind: PublishKind) {
     track.addEventListener("ended", () => {
@@ -451,6 +499,18 @@ export function useWebRtcMesh() {
   }
 
   async function stopSource(kind: PublishKind) {
+    if (kind === "screen" && nativeScreen.value) {
+      nativeScreen.value = null;
+      nativeOffered.clear();
+      nativeOutbox.clear();
+      nativeRetries.clear();
+      screenAudioMode.value = "none";
+      screenAudioNote.value = null;
+      // Tell viewers first so they drop the stream, then tear the native side down.
+      await announce(announcedTo);
+      await nativeShareApi.stop().catch(() => {});
+      return;
+    }
     const holder = kind === "mic" ? micStream : kind === "camera" ? cameraStream : screenStream;
     const prev = holder.value;
     if (!prev) return;
@@ -510,14 +570,8 @@ export function useWebRtcMesh() {
   }
 
   async function publishScreenShare(targetPeerIds: string[]) {
-    await stopScreenShare();
-    const support = await nativeSystemAudioSupport();
-    const useNative = support?.supported === true;
-
-    // With native capture the browser must not grab audio too (it would include our playback).
-    const options: DisplayMediaStreamOptions & Record<string, unknown> = useNative
-      ? { video: true, audio: false }
-      : {
+    // Start the picker immediately, while the click's transient activation is still valid.
+    const options: DisplayMediaStreamOptions & Record<string, unknown> = {
           video: true,
           audio: true,
           // Chromium hints; ignored where unsupported.
@@ -525,7 +579,21 @@ export function useWebRtcMesh() {
           restrictOwnAudio: true,
           suppressLocalAudioPlayback: false,
         };
+    if (!navigator.mediaDevices?.getDisplayMedia) {
+      throw new Error("此環境不支援螢幕擷取，請確認應用程式和系統版本。");
+    }
     const stream = await navigator.mediaDevices.getDisplayMedia(options);
+
+    await stopScreenShare();
+    const support = await nativeSystemAudioSupport();
+    const useNative = support?.supported === true;
+    // Native audio excludes our playback; never publish both audio sources.
+    if (useNative) {
+      for (const track of stream.getAudioTracks()) {
+        stream.removeTrack(track);
+        track.stop();
+      }
+    }
 
     let mode: ScreenAudioMode = stream.getAudioTracks().length > 0 ? "browser" : "none";
     let note: string | null = null;
@@ -558,6 +626,171 @@ export function useWebRtcMesh() {
     await addStreamToPeers(stream, targetPeerIds);
   }
 
+  // ---------------------------------------------------------------- native screen share
+
+  async function sendNative(peerId: string, msg: NativeScreenSignal) {
+    try {
+      await roomApi.sendRtcSignal(peerId, { nscreen: msg });
+    } catch {
+      // Peer may have just left.
+    }
+  }
+
+  async function offerNative(peerId: string) {
+    if (!nativeScreen.value) return;
+    nativeOffered.add(peerId);
+    nativeOutbox.set(peerId, []);
+    try {
+      const sdp = await nativeShareApi.offer(peerId);
+      await sendNative(peerId, { from: "sender", sdp: { type: "offer", sdp } });
+    } catch (err) {
+      console.warn("native share offer failed", peerId, err);
+      nativeOffered.delete(peerId);
+    }
+    // Flush candidates gathered while the offer was in flight, in order.
+    const queued = nativeOutbox.get(peerId) ?? [];
+    nativeOutbox.delete(peerId);
+    for (const c of queued) await sendNative(peerId, { from: "sender", candidate: c as RTCIceCandidateInit });
+  }
+
+  function onNativeEvent(ev: NativeShareEvent) {
+    switch (ev.event) {
+      case "ice_candidate": {
+        const candidate = { candidate: ev.candidate, sdpMid: ev.sdp_mid, sdpMLineIndex: ev.sdp_mline_index };
+        const box = nativeOutbox.get(ev.peer_id);
+        if (box) box.push(candidate);
+        else void sendNative(ev.peer_id, { from: "sender", candidate });
+        break;
+      }
+      case "peer_state":
+        if (ev.state === "failed" && nativeScreen.value && nativeOffered.has(ev.peer_id)) {
+          const n = nativeRetries.get(ev.peer_id) ?? 0;
+          if (n < 2) {
+            nativeRetries.set(ev.peer_id, n + 1);
+            setTimeout(() => void offerNative(ev.peer_id), 1000);
+          }
+        } else if (ev.state === "connected") {
+          nativeRetries.delete(ev.peer_id);
+        }
+        break;
+      case "started":
+        if (nativeScreen.value) nativeScreen.value = { ...nativeScreen.value, width: ev.width, height: ev.height };
+        break;
+      case "ended":
+        if (nativeScreen.value) void stopSource("screen").then(() => onSourceLost.value?.("screen", ev.reason));
+        break;
+      case "audio_ended":
+        if (nativeScreen.value) {
+          screenAudioMode.value = "none";
+          screenAudioNote.value = `電腦音訊已中斷：${ev.reason}`;
+        }
+        break;
+    }
+  }
+
+  /**
+   * Starts a native screen share. Frames go OS capture -> libwebrtc encoder -> network without
+   * entering the WebView; viewers get their own receive-only connection for it.
+   * Throws (with a user-readable message) if native capture can't start; nothing is published then.
+   */
+  async function publishNativeScreenShare(
+    targetPeerIds: string[],
+    source: { kind: NativeSourceKind; id: string | null; label: string },
+  ) {
+    const support = await nativeShareSupport();
+    if (!support.supported) throw new Error(support.reason ?? "此平台不支援原生擷取");
+
+    await stopScreenShare();
+    const started = await nativeShareApi.start(
+      {
+        kind: source.kind,
+        source_id: source.id,
+        include_audio: support.system_audio,
+        max_fps: 30,
+        max_bitrate_bps: computeBitratePlan(1, 0, 0).videoMaxBitrate,
+        ice_servers: ICE_URLS,
+      },
+      onNativeEvent,
+    );
+    nativeScreen.value = {
+      streamId: started.stream_id,
+      hasAudio: started.has_audio,
+      kind: source.kind,
+      label: source.label,
+      width: 0,
+      height: 0,
+    };
+    screenAudioMode.value = started.has_audio ? "native" : "none";
+    screenAudioNote.value = started.has_audio
+      ? null
+      : support.system_audio
+        ? "無法擷取電腦音訊，只會分享畫面"
+        : "此平台的原生擷取尚不支援電腦音訊，只會分享畫面";
+
+    await announce(targetPeerIds);
+    const budget = computeBitratePlan(targetPeerIds.length, 0, 0);
+    for (const pid of targetPeerIds) {
+      await offerNative(pid);
+      void nativeShareApi.setLimits(pid, budget.videoMaxBitrate, budget.maxFramerate).catch(() => {});
+    }
+  }
+
+  function closeScreenReceiver(peerId: string) {
+    const rx = screenRecv.get(peerId);
+    if (!rx) return;
+    screenRecv.delete(peerId);
+    rx.pc.close();
+    const byId = remoteRaw.get(peerId);
+    for (const sid of rx.streamIds) byId?.delete(sid);
+    bumpRemote();
+  }
+
+  async function handleNativeScreenSignal(peerId: string, msg: NativeScreenSignal) {
+    if (msg.from === "viewer") {
+      // We are the presenter: hand the viewer's answer / candidates to the native connection.
+      if (!nativeScreen.value) return;
+      try {
+        if (msg.sdp?.type === "answer" && msg.sdp.sdp) await nativeShareApi.answer(peerId, msg.sdp.sdp);
+        else if (msg.candidate?.candidate) {
+          await nativeShareApi.candidate(
+            peerId,
+            msg.candidate.candidate,
+            msg.candidate.sdpMid ?? "0",
+            msg.candidate.sdpMLineIndex ?? 0,
+          );
+        }
+      } catch (err) {
+        console.warn("native share signal failed", peerId, err);
+      }
+      return;
+    }
+
+    // We are a viewer of someone's native share.
+    if (msg.sdp?.type === "offer") {
+      closeScreenReceiver(peerId);
+      const pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
+      const rx: ScreenReceiver = { pc, pending: [], ready: false, streamIds: new Set() };
+      screenRecv.set(peerId, rx);
+      pc.ontrack = (e) => {
+        if (screenRecv.get(peerId) === rx) rx.streamIds.add(attachRemoteTrack(peerId, e));
+      };
+      pc.onicecandidate = (e) => {
+        if (e.candidate) void sendNative(peerId, { from: "viewer", candidate: e.candidate.toJSON() });
+      };
+      await pc.setRemoteDescription(msg.sdp);
+      const answer = await pc.createAnswer();
+      await pc.setLocalDescription(answer);
+      await sendNative(peerId, { from: "viewer", sdp: pc.localDescription!.toJSON() });
+      rx.ready = true;
+      for (const c of rx.pending.splice(0)) await pc.addIceCandidate(c).catch(() => {});
+    } else if (msg.candidate) {
+      const rx = screenRecv.get(peerId);
+      if (!rx) return;
+      if (!rx.ready) rx.pending.push(msg.candidate);
+      else await rx.pc.addIceCandidate(msg.candidate).catch(() => {});
+    }
+  }
+
   /**
    * Keeps peer connections aligned as participants join or leave:
    * tells newcomers what we publish, pushes active streams to them, and re-budgets bitrate.
@@ -572,6 +805,12 @@ export function useWebRtcMesh() {
 
     const fresh = admittedPeerIds.filter((pid) => !announcedTo.has(pid));
     if (fresh.length > 0) await announce(fresh);
+
+    if (nativeScreen.value) {
+      for (const pid of admittedPeerIds) {
+        if (!nativeOffered.has(pid)) await offerNative(pid);
+      }
+    }
 
     const active = activeLocalStreams();
     if (active.length > 0) {
@@ -588,14 +827,27 @@ export function useWebRtcMesh() {
     for (const [pid, pc] of peers.entries()) {
       await applyBitratePlan(pid, pc, baseline);
     }
+    if (nativeScreen.value) {
+      const plan = computeBitratePlan(admittedPeerIds.length, 0, 0);
+      for (const pid of nativeOffered) {
+        void nativeShareApi.setLimits(pid, plan.videoMaxBitrate, plan.maxFramerate).catch(() => {});
+      }
+    }
   }
 
   async function handleSignal(fromPeerId: string, payload: Record<string, unknown>) {
+    if (payload.nscreen) {
+      await handleNativeScreenSignal(fromPeerId, payload.nscreen as NativeScreenSignal);
+      return;
+    }
     if (payload.media) {
+      const media = payload.media as MediaAnnouncement;
       announcements.value = {
         ...announcements.value,
-        [fromPeerId]: payload.media as MediaAnnouncement,
+        [fromPeerId]: media,
       };
+      // Their native share ended (or they switched to the WebView path).
+      if (!media.screen?.startsWith(NATIVE_STREAM_PREFIX)) closeScreenReceiver(fromPeerId);
       return;
     }
 
@@ -615,6 +867,10 @@ export function useWebRtcMesh() {
   }
 
   function closePeer(peerId: string) {
+    closeScreenReceiver(peerId);
+    if (nativeOffered.delete(peerId)) void nativeShareApi.removePeer(peerId).catch(() => {});
+    nativeOutbox.delete(peerId);
+    nativeRetries.delete(peerId);
     peers.get(peerId)?.close();
     peers.delete(peerId);
     prevStats.delete(peerId);
@@ -646,6 +902,12 @@ export function useWebRtcMesh() {
     }
     void nativeAudio?.stop();
     nativeAudio = null;
+    if (nativeScreen.value) void nativeShareApi.stop().catch(() => {});
+    nativeScreen.value = null;
+    nativeOffered.clear();
+    nativeOutbox.clear();
+    nativeRetries.clear();
+    for (const pid of [...screenRecv.keys()]) closeScreenReceiver(pid);
     screenAudioMode.value = "none";
     screenAudioNote.value = null;
     remoteRaw.clear();
@@ -662,6 +924,8 @@ export function useWebRtcMesh() {
     micStream,
     cameraStream,
     screenStream,
+    nativeScreen,
+    isPresenting,
     localVersion,
     isMicEnabled,
     isCameraEnabled,
@@ -680,6 +944,7 @@ export function useWebRtcMesh() {
     onSourceLost,
     // actions
     publishScreenShare,
+    publishNativeScreenShare,
     stopScreenShare,
     toggleMic,
     toggleCamera,

@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use meetp2p_capture::{CaptureSession, SystemAudioCapture};
 use meetp2p_gateway::{GatewayPolicy, ResourceGateway};
+use meetp2p_native_share::NativeShare;
 use meetp2p_p2p::{RoomGuest, RoomHost};
 use tokio::sync::RwLock;
 
@@ -23,6 +24,7 @@ pub struct AppState {
     pub gateway: Arc<ResourceGateway>,
     pub capture: RwLock<Option<CaptureSession>>,
     pub system_audio: std::sync::Mutex<Option<SystemAudioCapture>>,
+    pub native_share: RwLock<Option<Arc<NativeShare>>>,
 }
 
 impl Default for AppState {
@@ -33,6 +35,7 @@ impl Default for AppState {
             gateway: Arc::new(ResourceGateway::new(policy)),
             capture: RwLock::new(None),
             system_audio: std::sync::Mutex::new(None),
+            native_share: RwLock::new(None),
         }
     }
 }
@@ -69,6 +72,16 @@ pub fn run() {
             features::capture::system_audio_status,
             features::capture::start_system_audio,
             features::capture::stop_system_audio,
+            features::native_share::native_share_support,
+            features::native_share::native_share_sources,
+            features::native_share::native_share_start,
+            features::native_share::native_share_offer,
+            features::native_share::native_share_answer,
+            features::native_share::native_share_candidate,
+            features::native_share::native_share_set_limits,
+            features::native_share::native_share_remove_peer,
+            features::native_share::native_share_stats,
+            features::native_share::native_share_stop,
         ])
         .run(tauri::generate_context!())
         .expect("error while running MeetP2P");

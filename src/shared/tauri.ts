@@ -182,3 +182,89 @@ export const systemAudioApi = {
   },
   stop: () => invoke<void>("stop_system_audio"),
 };
+
+// ---------------------------------------------------------------- native screen share
+
+export interface NativeShareSupport {
+  supported: boolean;
+  platform: string;
+  reason: string | null;
+  /** Source is chosen in the OS picker (macOS) instead of our list. */
+  system_picker: boolean;
+  system_audio: boolean;
+  encoder_backends: string[];
+  video_codecs: string[];
+}
+
+export type NativeSourceKind = "screen" | "window";
+
+export interface NativeSource {
+  id: string;
+  title: string;
+  kind: NativeSourceKind;
+}
+
+export interface NativeShareStartOptions {
+  kind: NativeSourceKind;
+  source_id: string | null;
+  include_audio: boolean;
+  max_fps?: number;
+  max_bitrate_bps?: number;
+  ice_servers?: string[];
+}
+
+export type NativeShareEvent =
+  | { event: "ice_candidate"; peer_id: string; candidate: string; sdp_mid: string; sdp_mline_index: number }
+  | { event: "peer_state"; peer_id: string; state: string }
+  | { event: "started"; width: number; height: number }
+  | { event: "ended"; reason: string }
+  | { event: "audio_ended"; reason: string };
+
+export interface NativeShareStats {
+  capture: {
+    width: number;
+    height: number;
+    frames_captured: number;
+    frames_skipped: number;
+    temporary_errors: number;
+    avg_convert_ms: number;
+    avg_capture_ms: number;
+    capture_fps: number;
+  };
+  peers: {
+    peer_id: string;
+    state: string;
+    codec: string;
+    encoder: string;
+    hardware_encoder: boolean;
+    width: number;
+    height: number;
+    fps: number;
+    frames_encoded: number;
+    frames_sent: number;
+    bytes_sent: number;
+    target_bitrate: number;
+    avg_encode_ms: number;
+    rtt_ms: number;
+    quality_limitation: string;
+  }[];
+}
+
+export const nativeShareApi = {
+  support: () => invoke<NativeShareSupport>("native_share_support"),
+  sources: () => invoke<NativeSource[]>("native_share_sources"),
+  start: (options: NativeShareStartOptions, onEvent: (ev: NativeShareEvent) => void) => {
+    const ch = new Channel<NativeShareEvent>();
+    ch.onmessage = onEvent;
+    return invoke<{ stream_id: string; has_audio: boolean }>("native_share_start", { options, onEvent: ch });
+  },
+  offer: (peerId: string) => invoke<string>("native_share_offer", { peerId }),
+  answer: (peerId: string, sdp: string) => invoke<void>("native_share_answer", { peerId, sdp }),
+  candidate: (peerId: string, candidate: string, sdpMid: string, sdpMlineIndex: number) =>
+    invoke<void>("native_share_candidate", { peerId, candidate, sdpMid, sdpMlineIndex }),
+  setLimits: (peerId: string, maxBitrateBps: number, maxFps: number) =>
+    invoke<void>("native_share_set_limits", { peerId, maxBitrateBps, maxFps }),
+  removePeer: (peerId: string) => invoke<void>("native_share_remove_peer", { peerId }),
+  stats: () => invoke<NativeShareStats>("native_share_stats"),
+  stop: () => invoke<void>("native_share_stop"),
+};

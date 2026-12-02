@@ -262,6 +262,29 @@ watch(
   },
 );
 
+// Shared computer audio that plays through the speakers is picked up again by the mic, and the
+// browser's echo canceller cannot remove it (it is not played by this app). Like Meet, warn the
+// presenter and offer to mute the mic / suggest headphones. Shown once per presentation.
+const echoHintDismissed = ref(false);
+watch(
+  () => rtc.localStream.value,
+  (stream) => {
+    if (stream) echoHintDismissed.value = false;
+  },
+);
+const showEchoHint = computed(
+  () =>
+    !echoHintDismissed.value &&
+    !!rtc.localStream.value &&
+    rtc.screenAudioMode.value !== "none" &&
+    !!rtc.micStream.value,
+);
+
+async function muteMicForPresentation() {
+  echoHintDismissed.value = true;
+  if (rtc.micStream.value) await toggleMic();
+}
+
 watch(panel, async (p) => {
   if (p === "chat") {
     unreadChat.value = 0;
@@ -1106,6 +1129,38 @@ async function leave() {
           @click="hostChangeNotice = null"
         >
           知道了
+        </button>
+      </div>
+    </div>
+
+    <!-- Echo hint while presenting computer audio with the mic on -->
+    <div
+      v-if="showEchoHint"
+      class="absolute bottom-24 right-4 z-30 flex w-[min(380px,calc(100vw-2rem))] flex-col gap-3 rounded-2xl bg-white p-4 text-sm text-[#3c4043] shadow-2xl"
+    >
+      <div class="flex items-start gap-3">
+        <MIcon name="volume" class="mt-0.5 text-[#1a73e8]" :size="20" />
+        <div class="flex-1 leading-relaxed">
+          <p class="font-medium text-[#202124]">你正在分享電腦音訊</p>
+          <p class="mt-1">
+            喇叭播出的聲音會被麥克風再收一次，其他人會聽到回音。請戴耳機，或在不說話時將麥克風靜音。
+          </p>
+        </div>
+      </div>
+      <div class="flex justify-end gap-2">
+        <button
+          type="button"
+          class="rounded-full px-4 py-2 font-medium text-[#1a73e8] hover:bg-[#1a73e8]/10"
+          @click="echoHintDismissed = true"
+        >
+          我有戴耳機
+        </button>
+        <button
+          type="button"
+          class="rounded-full bg-[#1a73e8] px-4 py-2 font-medium text-white hover:bg-[#1967d2]"
+          @click="muteMicForPresentation"
+        >
+          將麥克風靜音
         </button>
       </div>
     </div>

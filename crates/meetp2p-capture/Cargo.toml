@@ -4,6 +4,11 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = []
+# Linux system-audio capture via PipeWire (needs libpipewire-0.3-dev + clang at build time).
+pipewire = ["dep:pipewire"]
+
 [dependencies]
 serde.workspace = true
 thiserror.workspace = true
@@ -12,8 +17,12 @@ tokio-util.workspace = true
 tracing.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
+wasapi = "0.28.0"
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+pipewire = { version = "0.8", optional = true }

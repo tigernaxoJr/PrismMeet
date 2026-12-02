@@ -1,6 +1,11 @@
 import { computed, ref, shallowRef } from "vue";
 import { roomApi } from "@/shared/tauri";
 import {
+  nativeSystemAudioSupport,
+  startNativeSystemAudio,
+  type NativeSystemAudio,
+} from "@/features/room/nativeSystemAudio";
+import {
   computeBitratePlan,
   type BitratePlan,
   type QualityTier,
@@ -30,6 +35,14 @@ export interface RemotePeerMedia {
   /** Every incoming stream that carries audio (mic and screen-share audio), for playback. */
   audio: MediaStream[];
 }
+
+/**
+ * Where the screen share's audio comes from:
+ * - `native`: OS capture that excludes this app's own playback (no echo)
+ * - `browser`: getDisplayMedia audio (may include the meeting audio itself)
+ * - `none`: video only
+ */
+export type ScreenAudioMode = "native" | "browser" | "none";
 
 export interface DevicePrefs {
   mic: string;
@@ -78,6 +91,10 @@ export function useWebRtcMesh() {
   const micStream = shallowRef<MediaStream | null>(null);
   const cameraStream = shallowRef<MediaStream | null>(null);
   const screenStream = shallowRef<MediaStream | null>(null);
+  const screenAudioMode = ref<ScreenAudioMode>("none");
+  /** Why screen-share audio is missing or degraded, for the UI. */
+  const screenAudioNote = ref<string | null>(null);
+  let nativeAudio: NativeSystemAudio | null = null;
   /** Bumped whenever a local stream's tracks are swapped in place. */
   const localVersion = ref(0);
 
@@ -440,6 +457,13 @@ export function useWebRtcMesh() {
     holder.value = null;
     await removeStreamFromPeers(prev);
     prev.getTracks().forEach((t) => t.stop());
+    if (kind === "screen") {
+      const native = nativeAudio;
+      nativeAudio = null;
+      screenAudioMode.value = "none";
+      screenAudioNote.value = null;
+      await native?.stop();
+    }
   }
 
   /** Select an input device; if that source is live, hot-swap the track without renegotiating. */
@@ -487,10 +511,42 @@ export function useWebRtcMesh() {
 
   async function publishScreenShare(targetPeerIds: string[]) {
     await stopScreenShare();
-    const stream = await navigator.mediaDevices.getDisplayMedia({
-      video: true,
-      audio: true,
-    });
+    const support = await nativeSystemAudioSupport();
+    const useNative = support?.supported === true;
+
+    // With native capture the browser must not grab audio too (it would include our playback).
+    const options: DisplayMediaStreamOptions & Record<string, unknown> = useNative
+      ? { video: true, audio: false }
+      : {
+          video: true,
+          audio: true,
+          // Chromium hints; ignored where unsupported.
+          systemAudio: "include",
+          restrictOwnAudio: true,
+          suppressLocalAudioPlayback: false,
+        };
+    const stream = await navigator.mediaDevices.getDisplayMedia(options);
+
+    let mode: ScreenAudioMode = stream.getAudioTracks().length > 0 ? "browser" : "none";
+    let note: string | null = null;
+    if (useNative) {
+      try {
+        nativeAudio = await startNativeSystemAudio((reason) => {
+          screenAudioNote.value = `電腦音訊已中斷：${reason}`;
+        });
+        stream.addTrack(nativeAudio.track);
+        mode = "native";
+      } catch (err) {
+        note = `無法擷取電腦音訊，只會分享畫面（${String(err)}）`;
+      }
+    } else if (mode === "none") {
+      note = support?.reason
+        ? `只會分享畫面：${support.reason}`
+        : "此平台無法分享電腦音訊，只會分享畫面";
+    }
+    screenAudioMode.value = mode;
+    screenAudioNote.value = note;
+
     const videoTrack = stream.getVideoTracks()[0];
     if (videoTrack) {
       if ("contentHint" in videoTrack) {
@@ -588,6 +644,10 @@ export function useWebRtcMesh() {
       holder.value?.getTracks().forEach((t) => t.stop());
       holder.value = null;
     }
+    void nativeAudio?.stop();
+    nativeAudio = null;
+    screenAudioMode.value = "none";
+    screenAudioNote.value = null;
     remoteRaw.clear();
     bumpRemote();
     announcements.value = {};
@@ -597,6 +657,8 @@ export function useWebRtcMesh() {
   return {
     // local
     localStream,
+    screenAudioMode,
+    screenAudioNote,
     micStream,
     cameraStream,
     screenStream,

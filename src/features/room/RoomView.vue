@@ -255,6 +255,13 @@ function pushMessage(item: ChatItem) {
   if (panel.value !== "chat" && item.kind !== "system") unreadChat.value++;
 }
 
+watch(
+  () => rtc.screenAudioNote.value,
+  (note) => {
+    if (note) showToast(note, "error");
+  },
+);
+
 watch(panel, async (p) => {
   if (p === "chat") {
     unreadChat.value = 0;
@@ -570,7 +577,7 @@ async function leave() {
             >
               <div class="flex items-center gap-3 rounded-full bg-[#202124]/90 py-1.5 pl-4 pr-1.5 text-sm shadow-lg">
                 <MIcon name="present" :size="18" class="text-[#8ab4f8]" />
-                你正在向所有人簡報
+                你正在向所有人簡報{{ rtc.screenAudioMode.value === "none" ? "（未含音訊）" : "" }}
                 <button
                   type="button"
                   class="rounded-full bg-[#8ab4f8] px-4 py-1.5 text-sm font-medium text-[#202124] hover:bg-[#aecbfa]"
@@ -878,6 +885,24 @@ async function leave() {
         <template v-if="rtc.localStream.value">
           <MIcon name="present" :size="18" class="text-[#8ab4f8]" />
           你正在簡報
+          <span
+            class="flex items-center gap-1 rounded-full px-2 py-0.5 text-xs"
+            :class="
+              rtc.screenAudioMode.value === 'none'
+                ? 'bg-[#5f6368]/40 text-[#bdc1c6]'
+                : 'bg-[#8ab4f8]/15 text-[#8ab4f8]'
+            "
+            :title="
+              rtc.screenAudioMode.value === 'native'
+                ? '分享電腦播放的聲音（不含會議中其他人的聲音）'
+                : rtc.screenAudioMode.value === 'browser'
+                  ? '分享瀏覽器擷取的音訊'
+                  : (rtc.screenAudioNote.value ?? '只分享畫面')
+            "
+          >
+            <MIcon :name="rtc.screenAudioMode.value === 'none' ? 'volume_off' : 'volume'" :size="14" />
+            {{ rtc.screenAudioMode.value === "none" ? "未含音訊" : "含電腦音訊" }}
+          </span>
         </template>
       </div>
 

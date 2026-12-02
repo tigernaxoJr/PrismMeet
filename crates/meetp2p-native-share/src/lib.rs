@@ -81,6 +81,8 @@ pub struct NativeSource {
     pub id: String,
     pub title: String,
     pub kind: SourceKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thumbnail: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -178,4 +180,9 @@ pub fn support() -> NativeShareSupport {
 /// Screens (and windows) the native capturer can see.
 pub fn list_sources() -> Result<Vec<NativeSource>, NativeShareError> {
     imp::list_sources()
+}
+
+/// Captures a lightweight preview thumbnail for the given source, if supported on this OS.
+pub fn preview_source(kind: SourceKind, source_id: Option<&str>) -> Option<String> {
+    imp::preview_source(kind, source_id)
 }

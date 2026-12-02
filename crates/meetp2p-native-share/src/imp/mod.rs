@@ -32,17 +32,23 @@ use sink::{FirstResult, FrameSink, Refresher};
 #[cfg(target_os = "windows")]
 mod capture_win;
 #[cfg(target_os = "windows")]
-use capture_win::{WinCapture as OsCapture, list_sources as os_list_sources};
+use capture_win::{
+    WinCapture as OsCapture, list_sources as os_list_sources, preview_source as os_preview_source,
+};
 
 #[cfg(target_os = "macos")]
 mod capture_mac;
 #[cfg(target_os = "macos")]
-use capture_mac::{MacCapture as OsCapture, list_sources as os_list_sources};
+use capture_mac::{
+    MacCapture as OsCapture, list_sources as os_list_sources, preview_source as os_preview_source,
+};
 
 #[cfg(target_os = "linux")]
 mod capture_lin;
 #[cfg(target_os = "linux")]
-use capture_lin::{LinuxCapture as OsCapture, list_sources as os_list_sources};
+use capture_lin::{
+    LinuxCapture as OsCapture, list_sources as os_list_sources, preview_source as os_preview_source,
+};
 
 #[cfg(target_os = "windows")]
 const PLATFORM: &str = "windows";
@@ -111,6 +117,10 @@ pub fn support() -> NativeShareSupport {
 
 pub fn list_sources() -> Result<Vec<NativeSource>, NativeShareError> {
     os_list_sources()
+}
+
+pub fn preview_source(kind: crate::SourceKind, source_id: Option<&str>) -> Option<String> {
+    os_preview_source(kind, source_id)
 }
 
 fn start_os_capture(opts: &StartOptions, sink: Arc<FrameSink>) -> Result<OsCapture, NativeShareError> {
@@ -484,6 +494,11 @@ impl NativeShare {
             out.push(s);
         }
         ShareStats { capture, peers: out }
+    }
+
+    /// Returns the latest downscaled BMP preview data URI `(seq, data_url)` if newer than `after_seq`.
+    pub fn live_preview(&self, after_seq: u32) -> Option<(u32, String)> {
+        self.sink.preview_frame(after_seq)
     }
 
     /// Stops capture, audio and every connection. Idempotent.

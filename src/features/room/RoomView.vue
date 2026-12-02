@@ -15,6 +15,7 @@ import MIcon from "@/shared/MIcon.vue";
 import type { MIconName } from "@/shared/icons";
 import { avatarColor, initials } from "@/shared/avatar";
 import {
+  nativeShareApi,
   roomApi,
   type NativeShareSupport,
   type NativeSource,
@@ -76,6 +77,8 @@ let clockTimer: ReturnType<typeof setInterval> | null = null;
 let toastTimer: ReturnType<typeof setTimeout> | null = null;
 
 const isHost = computed(() => props.session.role === "host");
+const autoAdmit = ref(!!props.session.auto_admit);
+const mutedPeers = ref<Set<string>>(new Set());
 const selfPeer = computed(() => peers.value.find((p) => p.peer_id === props.session.peer_id));
 const isWaitingApproval = computed(() => selfPeer.value?.status === "waiting_approval");
 
@@ -232,9 +235,34 @@ const gridCols = computed(() => {
 
 const remoteAudioSinks = computed(() =>
   Object.entries(rtc.remoteMedia.value).flatMap(([pid, m]) =>
-    m.audio.map((stream) => ({ key: `${pid}:${stream.id}`, stream })),
+    m.audio.map((stream) => ({ key: `${pid}:${stream.id}`, peerId: pid, stream })),
   ),
 );
+
+async function toggleAutoAdmit(next: boolean) {
+  autoAdmit.value = next;
+  try {
+    await roomApi.setAutoAdmit(next);
+    showToast(next ? "已開啟自動允許加入" : "已改為需房主核准加入");
+  } catch (err) {
+    autoAdmit.value = !next;
+    showToast(`切換失敗：${String(err)}`, "error");
+  }
+}
+
+function toggleMutePeer(peerId: string) {
+  const next = new Set(mutedPeers.value);
+  const muting = !next.has(peerId);
+  if (muting) {
+    next.add(peerId);
+    if (isHost.value) {
+      void roomApi.sendRtcSignal(peerId, { host_mute: true }).catch(() => {});
+    }
+  } else {
+    next.delete(peerId);
+  }
+  mutedPeers.value = next;
+}
 
 const panelButtons = computed(
   (): { kind: PanelKind; icon: MIconName; title: string; badge: number }[] => [
@@ -361,6 +389,7 @@ onMounted(async () => {
         };
         break;
       case "rtc_signal_received":
+        if (ev.payload.host_mute) showToast("主辦人已將你靜音");
         void rtc.handleSignal(ev.from_peer_id, ev.payload);
         break;
       case "resources_updated":
@@ -400,6 +429,7 @@ onUnmounted(() => {
   if (document.fullscreenElement) void document.exitFullscreen().catch(() => {});
   if (clockTimer) clearInterval(clockTimer);
   if (toastTimer) clearTimeout(toastTimer);
+  if (nativePreviewTimer) clearInterval(nativePreviewTimer);
 });
 
 async function copyTicket() {
@@ -488,13 +518,50 @@ function openDeviceMenu(kind: "audio" | "video") {
   }
 }
 
-/** My own native share has no in-app preview (its frames never enter the WebView). */
 const localPresentationName = computed(() => {
   const native = rtc.nativeScreen.value;
   if (!native) return "你的簡報";
   const size = native.width ? `，${native.width}×${native.height}` : "";
-  return `你的簡報（原生擷取：${native.label}${size}，為節省效能不顯示預覽）`;
+  return `你的簡報（原生擷取：${native.label}${size}）`;
 });
+
+const nativePreviewUrl = ref<string | null>(null);
+let nativePreviewSeq = 0;
+let nativePreviewTimer: ReturnType<typeof setInterval> | null = null;
+let nativePreviewBusy = false;
+
+async function refreshNativePreview() {
+  if (!rtc.nativeScreen.value || nativePreviewBusy) return;
+  nativePreviewBusy = true;
+  try {
+    const frame = await nativeShareApi.livePreview(nativePreviewSeq);
+    if (rtc.nativeScreen.value && frame) {
+      nativePreviewSeq = frame.seq;
+      nativePreviewUrl.value = frame.data_url;
+    }
+  } catch {
+    // Keep last preview frame on transient errors.
+  } finally {
+    nativePreviewBusy = false;
+  }
+}
+
+watch(
+  () => rtc.nativeScreen.value,
+  (native) => {
+    if (nativePreviewTimer) {
+      clearInterval(nativePreviewTimer);
+      nativePreviewTimer = null;
+    }
+    if (!native) {
+      nativePreviewSeq = 0;
+      nativePreviewUrl.value = null;
+      return;
+    }
+    void refreshNativePreview();
+    nativePreviewTimer = setInterval(refreshNativePreview, 66);
+  },
+);
 
 // ---------------------------------------------------------------- screen share (two paths)
 
@@ -638,6 +705,12 @@ async function leave() {
               :mic-on="true"
               :low-quality="!stagePresentation.isLocal && isLowQuality(stagePresentation.peerId)"
             />
+            <img
+              v-if="stagePresentation.isLocal && !stagePresentation.stream && nativePreviewUrl"
+              :src="nativePreviewUrl"
+              alt="你的簡報預覽"
+              class="pointer-events-none absolute inset-0 h-full w-full rounded-xl object-contain"
+            />
             <!-- Fullscreen toggle (remote presentations) -->
             <button
               v-if="!stagePresentation.isLocal"
@@ -777,13 +850,31 @@ async function leave() {
 
             <div class="mt-6 flex gap-3 rounded-lg bg-[#e8f0fe] p-3 text-xs leading-relaxed text-[#174ea6]">
               <MIcon name="lock" :size="18" />
-              <span>點對點加密直連，不經過任何伺服器。新成員需由房主核准才能加入。</span>
+              <span>
+                {{
+                  autoAdmit
+                    ? "點對點加密直連，不經過任何伺服器。目前為自動加入：持有邀請碼即可直接進入。"
+                    : "點對點加密直連，不經過任何伺服器。新成員需由房主核准才能加入。"
+                }}
+              </span>
             </div>
+            <label
+              v-if="isHost"
+              class="mt-4 flex cursor-pointer items-start gap-2.5 rounded-lg border border-[#dadce0] p-3 text-xs text-[#3c4043] hover:bg-[#f8f9fa]"
+            >
+              <input
+                :checked="autoAdmit"
+                type="checkbox"
+                class="mt-0.5 h-4 w-4 rounded border-[#80868b] text-[#1a73e8] focus:ring-[#1a73e8]"
+                @change="toggleAutoAdmit(($event.target as HTMLInputElement).checked)"
+              />
+              <span>自動允許加入（持有邀請碼即可直接進入，無需手動核准）</span>
+            </label>
           </div>
 
           <!-- People -->
           <div v-else-if="panel === 'people'" class="flex-1 overflow-y-auto pb-4 text-sm">
-            <div v-if="session.ticket" class="px-4 pb-3">
+            <div v-if="session.ticket" class="space-y-2.5 px-4 pb-3">
               <button
                 type="button"
                 class="flex w-full items-center justify-center gap-2 rounded-full border border-[#dadce0] py-2 font-medium text-[#1a73e8] hover:bg-[#1a73e8]/5"
@@ -792,6 +883,18 @@ async function leave() {
                 <MIcon name="person_add" :size="18" />
                 新增參與者（複製邀請碼）
               </button>
+              <label
+                v-if="isHost"
+                class="flex cursor-pointer items-center gap-2 rounded-lg bg-[#f8f9fa] px-3 py-2 text-xs text-[#3c4043]"
+              >
+                <input
+                  :checked="autoAdmit"
+                  type="checkbox"
+                  class="h-4 w-4 rounded border-[#80868b] text-[#1a73e8] focus:ring-[#1a73e8]"
+                  @change="toggleAutoAdmit(($event.target as HTMLInputElement).checked)"
+                />
+                <span>自動允許加入（免逐一核准）</span>
+              </label>
             </div>
 
             <template v-if="pendingPeers.length">
@@ -859,6 +962,20 @@ async function leave() {
                 <VoiceBars v-if="t.micOn" :level="t.level" :active="t.speaking" size="sm" tone="light" />
                 <MIcon v-else name="mic_off" :size="18" />
               </span>
+              <button
+                v-if="!t.isSelf"
+                type="button"
+                class="rounded-full px-2 py-1 text-xs transition"
+                :class="
+                  mutedPeers.has(t.peerId)
+                    ? 'bg-[#fce8e6] text-[#d93025] hover:bg-[#fad2cf]'
+                    : 'text-[#5f6368] hover:bg-[#e8eaed]'
+                "
+                :title="mutedPeers.has(t.peerId) ? '解除靜音' : '將對方靜音'"
+                @click="toggleMutePeer(t.peerId)"
+              >
+                {{ mutedPeers.has(t.peerId) ? "已靜音" : "靜音" }}
+              </button>
               <button
                 v-if="isHost && !t.isSelf"
                 type="button"
@@ -1117,6 +1234,7 @@ async function leave() {
       :key="a.key"
       :stream="a.stream"
       :sink-id="rtc.prefs.value.speaker"
+      :muted="mutedPeers.has(a.peerId)"
     />
 
     <DeviceMenu

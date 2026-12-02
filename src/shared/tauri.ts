@@ -25,6 +25,7 @@ export interface RoomSessionInfo {
   display_name: string;
   role: PeerRole;
   ticket: string | null;
+  auto_admit?: boolean;
 }
 
 export type RoomEvent =
@@ -80,12 +81,13 @@ export type RoomEvent =
     };
 
 export const roomApi = {
-  createRoom: (roomName: string, displayName: string) =>
-    invoke<RoomSessionInfo>("create_room", { roomName, displayName }),
+  createRoom: (roomName: string, displayName: string, autoAdmit = false) =>
+    invoke<RoomSessionInfo>("create_room", { roomName, displayName, autoAdmit }),
   joinRoom: (ticket: string, displayName: string) =>
     invoke<RoomSessionInfo>("join_room", { ticket, displayName }),
   leaveRoom: () => invoke<void>("leave_room"),
   admitPeer: (peerId: string) => invoke<void>("admit_peer", { peerId }),
+  setAutoAdmit: (enabled: boolean) => invoke<void>("set_auto_admit", { enabled }),
   revokePeer: (peerId: string, reason?: string) =>
     invoke<void>("revoke_peer", { peerId, reason }),
   sendChat: (text: string) => invoke<void>("send_chat", { text }),
@@ -202,6 +204,7 @@ export interface NativeSource {
   id: string;
   title: string;
   kind: NativeSourceKind;
+  thumbnail?: string;
 }
 
 export interface NativeShareStartOptions {
@@ -253,6 +256,10 @@ export interface NativeShareStats {
 export const nativeShareApi = {
   support: () => invoke<NativeShareSupport>("native_share_support"),
   sources: () => invoke<NativeSource[]>("native_share_sources"),
+  preview: (kind: NativeSourceKind, sourceId: string | null) =>
+    invoke<string | null>("native_share_preview", { kind, sourceId }),
+  livePreview: (afterSeq: number) =>
+    invoke<{ seq: number; data_url: string } | null>("native_share_live_preview", { afterSeq }),
   start: (options: NativeShareStartOptions, onEvent: (ev: NativeShareEvent) => void) => {
     const ch = new Channel<NativeShareEvent>();
     ch.onmessage = onEvent;

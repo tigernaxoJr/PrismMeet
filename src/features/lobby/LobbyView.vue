@@ -26,6 +26,7 @@ const nameInput = ref<HTMLInputElement | null>(null);
 const roomInput = ref<HTMLInputElement | null>(null);
 const now = ref(new Date());
 const slide = ref(0);
+const autoAdmit = ref(false);
 
 const slides = [
   { title: "取得可分享的邀請碼", text: "建立會議後複製邀請碼，傳給想邀請的人即可加入。" },
@@ -80,7 +81,7 @@ async function run(mode: "host" | "guest") {
   try {
     const info =
       mode === "host"
-        ? await roomApi.createRoom(roomName.value.trim() || `${name} 的會議`, name)
+        ? await roomApi.createRoom(roomName.value.trim() || `${name} 的會議`, name, autoAdmit.value)
         : await roomApi.joinRoom(ticket.value.trim(), name);
     emit("entered", info);
   } catch (err) {
@@ -242,6 +243,14 @@ async function run(mode: "host" | "guest") {
             maxlength="60"
             class="mt-1 w-full rounded-md border border-[#80868b] px-3 py-2.5 focus:border-[#1a73e8] focus:outline-none focus:ring-1 focus:ring-[#1a73e8]"
           />
+        </label>
+        <label class="mt-4 flex cursor-pointer items-start gap-2.5 text-sm text-[#3c4043]">
+          <input
+            v-model="autoAdmit"
+            type="checkbox"
+            class="mt-0.5 h-4 w-4 rounded border-[#80868b] text-[#1a73e8] focus:ring-[#1a73e8]"
+          />
+          <span>自動允許加入（持有邀請碼即可直接進入，無需手動核准）</span>
         </label>
         <div class="mt-8 flex justify-end gap-2 text-sm font-medium">
           <button

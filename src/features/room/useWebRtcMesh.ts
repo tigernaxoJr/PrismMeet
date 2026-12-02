@@ -28,6 +28,7 @@ export interface NativeScreenShare {
   streamId: string;
   hasAudio: boolean;
   kind: NativeSourceKind;
+  sourceId: string | null;
   label: string;
   width: number;
   height: number;
@@ -299,7 +300,8 @@ export function useWebRtcMesh() {
       }
       const enc = params.encodings[0];
       if (sender.track.kind === "video") {
-        enc.maxBitrate = plan.videoMaxBitrate;
+        const isScreen = Boolean(screenStream.value?.getVideoTracks().includes(sender.track));
+        enc.maxBitrate = isScreen ? plan.screenMaxBitrate : plan.videoMaxBitrate;
         enc.scaleResolutionDownBy = plan.scaleResolutionDownBy;
         enc.maxFramerate = plan.maxFramerate;
       } else if (sender.track.kind === "audio") {
@@ -707,7 +709,7 @@ export function useWebRtcMesh() {
         source_id: source.id,
         include_audio: support.system_audio,
         max_fps: 30,
-        max_bitrate_bps: computeBitratePlan(1, 0, 0).videoMaxBitrate,
+        max_bitrate_bps: computeBitratePlan(1, 0, 0).screenMaxBitrate,
         ice_servers: ICE_URLS,
       },
       onNativeEvent,
@@ -716,6 +718,7 @@ export function useWebRtcMesh() {
       streamId: started.stream_id,
       hasAudio: started.has_audio,
       kind: source.kind,
+      sourceId: source.id,
       label: source.label,
       width: 0,
       height: 0,
@@ -731,7 +734,7 @@ export function useWebRtcMesh() {
     const budget = computeBitratePlan(targetPeerIds.length, 0, 0);
     for (const pid of targetPeerIds) {
       await offerNative(pid);
-      void nativeShareApi.setLimits(pid, budget.videoMaxBitrate, budget.maxFramerate).catch(() => {});
+      void nativeShareApi.setLimits(pid, budget.screenMaxBitrate, budget.maxFramerate).catch(() => {});
     }
   }
 
@@ -830,12 +833,16 @@ export function useWebRtcMesh() {
     if (nativeScreen.value) {
       const plan = computeBitratePlan(admittedPeerIds.length, 0, 0);
       for (const pid of nativeOffered) {
-        void nativeShareApi.setLimits(pid, plan.videoMaxBitrate, plan.maxFramerate).catch(() => {});
+        void nativeShareApi.setLimits(pid, plan.screenMaxBitrate, plan.maxFramerate).catch(() => {});
       }
     }
   }
 
   async function handleSignal(fromPeerId: string, payload: Record<string, unknown>) {
+    if (payload.host_mute) {
+      if (micStream.value) await stopSource("mic");
+      return;
+    }
     if (payload.nscreen) {
       await handleNativeScreenSignal(fromPeerId, payload.nscreen as NativeScreenSignal);
       return;

@@ -41,7 +41,14 @@ pub(crate) fn list_sources() -> Result<Vec<NativeSource>, NativeShareError> {
         {
             title.push_str(&format!(" · {}", name.trim()));
         }
-        out.push(NativeSource { id: format!("{MONITOR_PREFIX}{device}"), title, kind: SourceKind::Screen });
+        out.push(NativeSource {
+            id: format!("{MONITOR_PREFIX}{device}"),
+            title,
+            kind: SourceKind::Screen,
+            thumbnail: meetp2p_capture::platform_windows::capture_hmonitor_thumbnail(
+                m.as_raw_hmonitor() as isize,
+            ),
+        });
     }
 
     let me = std::process::id();
@@ -55,10 +62,12 @@ pub(crate) fn list_sources() -> Result<Vec<NativeSource>, NativeShareError> {
         }
         let app = w.process_name().unwrap_or_default();
         let title = if app.is_empty() { title } else { format!("{title} — {app}") };
+        let hwnd = w.as_raw_hwnd() as isize;
         out.push(NativeSource {
-            id: format!("{WINDOW_PREFIX}{}", w.as_raw_hwnd() as usize),
+            id: format!("{WINDOW_PREFIX}{}", hwnd as usize),
             title,
             kind: SourceKind::Window,
+            thumbnail: meetp2p_capture::platform_windows::capture_window_thumbnail(hwnd),
         });
     }
     Ok(out)
@@ -67,6 +76,18 @@ pub(crate) fn list_sources() -> Result<Vec<NativeSource>, NativeShareError> {
 enum Target {
     Monitor(Monitor),
     Window(Window),
+}
+
+pub(crate) fn preview_source(kind: SourceKind, source_id: Option<&str>) -> Option<String> {
+    let target = resolve(kind, source_id?).ok()?;
+    match target {
+        Target::Monitor(m) => meetp2p_capture::platform_windows::capture_hmonitor_thumbnail(
+            m.as_raw_hmonitor() as isize,
+        ),
+        Target::Window(w) => {
+            meetp2p_capture::platform_windows::capture_window_thumbnail(w.as_raw_hwnd() as isize)
+        }
+    }
 }
 
 fn resolve(kind: SourceKind, id: &str) -> Result<Target, NativeShareError> {
@@ -168,5 +189,22 @@ impl WinCapture {
 impl Drop for WinCapture {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_list_and_preview_thumbnails() {
+        let sources = list_sources().expect("list_sources");
+        let screens: Vec<_> = sources.iter().filter(|s| s.kind == SourceKind::Screen).collect();
+        assert!(!screens.is_empty(), "expected at least one screen");
+        let first_screen = screens[0];
+        let thumb = first_screen.thumbnail.as_deref().expect("screen thumbnail must be Some");
+        assert!(thumb.starts_with("data:image/bmp;base64,"));
+        let preview = preview_source(SourceKind::Screen, Some(&first_screen.id));
+        assert!(preview.is_some(), "preview_source for screen must be Some");
     }
 }

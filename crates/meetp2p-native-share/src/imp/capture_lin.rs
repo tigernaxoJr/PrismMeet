@@ -26,6 +26,10 @@ fn make_capturer(source_type: DesktopCaptureSourceType) -> Result<DesktopCapture
     })
 }
 
+pub(crate) fn preview_source(_kind: SourceKind, _source_id: Option<&str>) -> Option<String> {
+    None
+}
+
 pub(crate) fn list_sources() -> Result<Vec<NativeSource>, NativeShareError> {
     let mut out = Vec::new();
     if let Ok(screens) = make_capturer(DesktopCaptureSourceType::Screen) {
@@ -39,6 +43,7 @@ pub(crate) fn list_sources() -> Result<Vec<NativeSource>, NativeShareError> {
                 id: format!("{SCREEN_PREFIX}{}", s.id()),
                 title,
                 kind: SourceKind::Screen,
+                thumbnail: None,
             });
         }
     }
@@ -52,6 +57,7 @@ pub(crate) fn list_sources() -> Result<Vec<NativeSource>, NativeShareError> {
                 id: format!("{WINDOW_PREFIX}{}", w.id()),
                 title,
                 kind: SourceKind::Window,
+                thumbnail: None,
             });
         }
     }

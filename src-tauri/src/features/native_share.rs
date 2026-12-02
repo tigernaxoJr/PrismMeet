@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use meetp2p_native_share::{
-    NativeShare, NativeShareSupport, NativeSource, ShareEvent, ShareStats, StartOptions,
+    NativeShare, NativeShareSupport, NativeSource, ShareEvent, ShareStats, SourceKind, StartOptions,
 };
 use serde::Serialize;
 use tauri::State;
@@ -42,6 +42,18 @@ pub async fn native_share_sources() -> Result<Vec<NativeSource>, String> {
         .await
         .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn native_share_preview(
+    kind: SourceKind,
+    source_id: Option<String>,
+) -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        meetp2p_native_share::preview_source(kind, source_id.as_deref())
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -116,6 +128,23 @@ pub async fn native_share_remove_peer(state: State<'_, AppState>, peer_id: Strin
 #[tauri::command]
 pub async fn native_share_stats(state: State<'_, AppState>) -> Result<ShareStats, String> {
     Ok(current(&state).await?.stats().await)
+}
+
+#[derive(Serialize)]
+pub struct LivePreviewFrame {
+    seq: u32,
+    data_url: String,
+}
+
+#[tauri::command]
+pub async fn native_share_live_preview(
+    state: State<'_, AppState>,
+    after_seq: u32,
+) -> Result<Option<LivePreviewFrame>, String> {
+    Ok(current(&state)
+        .await?
+        .live_preview(after_seq)
+        .map(|(seq, data_url)| LivePreviewFrame { seq, data_url }))
 }
 
 #[tauri::command]

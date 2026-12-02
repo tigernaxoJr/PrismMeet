@@ -21,6 +21,10 @@ pub(crate) fn list_sources() -> Result<Vec<NativeSource>, NativeShareError> {
     Ok(Vec::new())
 }
 
+pub(crate) fn preview_source(_kind: SourceKind, _source_id: Option<&str>) -> Option<String> {
+    None
+}
+
 fn new_capturer() -> Result<DesktopCapturer, NativeShareError> {
     // Generic = display or window, whatever the user picks in the system picker.
     let mut opts = DesktopCapturerOptions::new(DesktopCaptureSourceType::Generic);

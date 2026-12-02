@@ -20,6 +20,10 @@ pub fn list_sources() -> Result<Vec<NativeSource>, NativeShareError> {
     Err(NativeShareError::Unsupported(REASON.into()))
 }
 
+pub fn preview_source(_kind: crate::SourceKind, _source_id: Option<&str>) -> Option<String> {
+    None
+}
+
 pub struct NativeShare;
 
 impl NativeShare {
@@ -56,6 +60,9 @@ impl NativeShare {
     }
     pub async fn stats(&self) -> ShareStats {
         ShareStats::default()
+    }
+    pub fn live_preview(&self, _after_seq: u32) -> Option<(u32, String)> {
+        None
     }
     pub fn stop(&self) {}
 }

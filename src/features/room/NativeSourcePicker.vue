@@ -35,7 +35,7 @@ function label(s: NativeSource) {
 <template>
   <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4" @click.self="emit('cancel')">
     <div
-      class="flex max-h-[80vh] w-[min(520px,100%)] flex-col overflow-hidden rounded-2xl bg-white text-sm text-[#202124] shadow-2xl"
+      class="flex max-h-[80vh] w-[min(700px,100%)] flex-col overflow-hidden rounded-2xl bg-white text-sm text-[#202124] shadow-2xl"
       role="dialog"
       aria-modal="true"
       aria-labelledby="native-picker-title"
@@ -63,21 +63,26 @@ function label(s: NativeSource) {
         </button>
       </div>
 
-      <div class="min-h-[160px] flex-1 overflow-y-auto py-2">
+      <div class="min-h-[200px] flex-1 overflow-y-auto">
         <p v-if="sources === null" class="px-6 py-6 text-[#5f6368]">正在讀取可分享的來源…</p>
         <p v-else-if="shown.length === 0" class="px-6 py-6 text-[#5f6368]">
           {{ tab === "screen" ? "找不到可分享的螢幕。" : "找不到可分享的視窗。" }}
         </p>
-        <button
-          v-for="s in shown"
-          :key="`${s.kind}-${s.id}`"
-          type="button"
-          class="flex w-full items-center gap-3 px-6 py-3 text-left hover:bg-[#f1f3f4]"
-          @click="emit('pick', s, label(s))"
-        >
-          <MIcon :name="s.kind === 'screen' ? 'present' : 'apps'" :size="20" class="shrink-0 text-[#5f6368]" />
-          <span class="min-w-0 flex-1 truncate" :title="label(s)">{{ label(s) }}</span>
-        </button>
+        <div v-else class="grid grid-cols-2 gap-3 px-6 py-4 sm:grid-cols-3">
+          <button
+            v-for="s in shown"
+            :key="`${s.kind}-${s.id}`"
+            type="button"
+            class="group flex flex-col rounded-xl border border-[#e8eaed] p-2 text-left transition hover:border-[#1a73e8] hover:bg-[#f1f3f4]"
+            @click="emit('pick', s, label(s))"
+          >
+            <div class="flex aspect-video w-full items-center justify-center overflow-hidden rounded-lg border border-[#dadce0] bg-[#f8f9fa]">
+              <img v-if="s.thumbnail" :src="s.thumbnail" :alt="label(s)" class="h-full w-full object-contain" />
+              <MIcon v-else :name="s.kind === 'screen' ? 'present' : 'apps'" :size="28" class="text-[#5f6368]" />
+            </div>
+            <span class="mt-2 w-full truncate text-xs font-medium text-[#202124]" :title="label(s)">{{ label(s) }}</span>
+          </button>
+        </div>
       </div>
 
       <div class="flex justify-end border-t border-[#e8eaed] px-4 py-3">

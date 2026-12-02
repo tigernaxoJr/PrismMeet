@@ -6,6 +6,7 @@ test("steps down video bitrate with viewer count and congestion while preserving
   const high = computeBitratePlan(1, 0, 25);
   assert.equal(high.tier, "high");
   assert.equal(high.scaleResolutionDownBy, 1);
+  assert.ok(high.screenMaxBitrate > high.videoMaxBitrate);
 
   const byPeers = computeBitratePlan(3, 0, 25);
   assert.equal(byPeers.tier, "medium");

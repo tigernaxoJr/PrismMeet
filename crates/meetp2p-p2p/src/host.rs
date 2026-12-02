@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -54,6 +54,7 @@ pub struct RoomHost {
     ticket: RoomTicket,
     next_join_seq: AtomicU64,
     next_msg_seq: AtomicU64,
+    auto_admit: AtomicBool,
     failover_auth: Option<FailoverAuth>,
     guests: Arc<RwLock<HashMap<String, ConnectedGuest>>>,
     shared_files: Arc<RwLock<HashMap<String, Vec<SharedFileSource>>>>,
@@ -150,6 +151,7 @@ impl RoomHost {
             ticket,
             next_join_seq: AtomicU64::new(1),
             next_msg_seq: AtomicU64::new(1),
+            auto_admit: AtomicBool::new(false),
             failover_auth,
             guests: Arc::new(RwLock::new(HashMap::new())),
             shared_files: Arc::new(RwLock::new(shared_files)),
@@ -183,6 +185,27 @@ impl RoomHost {
 
     pub fn peer_id(&self) -> &str {
         &self.host_peer_id
+    }
+
+    pub fn auto_admit(&self) -> bool {
+        self.auto_admit.load(Ordering::Relaxed)
+    }
+
+    pub async fn set_auto_admit(&self, enabled: bool) {
+        self.auto_admit.store(enabled, Ordering::Relaxed);
+        if enabled {
+            let waiting: Vec<String> = self
+                .guests
+                .read()
+                .await
+                .values()
+                .filter(|g| g.summary.status == PeerStatus::WaitingApproval)
+                .map(|g| g.summary.peer_id.clone())
+                .collect();
+            for pid in waiting {
+                let _ = self.admit_peer(&pid).await;
+            }
+        }
     }
 
     pub fn ticket(&self) -> &RoomTicket {
@@ -600,7 +623,7 @@ impl RoomHost {
         let (outbound_tx, mut outbound_rx) = mpsc::unbounded_channel();
         let cancel = CancellationToken::new();
         let join_seq = self.next_join_seq.fetch_add(1, Ordering::Relaxed);
-        let initial_status = if is_failover_rejoin {
+        let initial_status = if is_failover_rejoin || self.auto_admit.load(Ordering::Relaxed) {
             PeerStatus::Admitted
         } else {
             PeerStatus::WaitingApproval
@@ -625,9 +648,11 @@ impl RoomHost {
                 },
             );
         }
-        if is_failover_rejoin {
+        if initial_status == PeerStatus::Admitted {
             let peers = self.peers_snapshot().await;
             let resources = self.gateway.policy().granted_descriptors(&peer_id);
+            let chats = self.chat_history.read().await.clone();
+            let files = self.file_history.read().await.clone();
             let _ = outbound_tx.send(WireMessage::JoinDecision {
                 admitted: true,
                 reason: None,
@@ -636,6 +661,9 @@ impl RoomHost {
                 room_secret: Some(self.ticket.secret.clone()),
                 epoch: self.ticket.epoch,
             });
+            if !chats.is_empty() || !files.is_empty() {
+                let _ = outbound_tx.send(WireMessage::HistorySync { chats, files });
+            }
         }
         self.broadcast_peers().await;
 

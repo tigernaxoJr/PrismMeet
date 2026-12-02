@@ -228,3 +228,22 @@ macOS 的原生路徑目前沒有電腦音訊，因為 `meetp2p-capture` 還沒�
 - 觀看端移除簡報
 - 原生啟動失敗時顯示原因，詢問後才改用系統預設
 - 改用一次之後，設定仍是原生
+
+## 第三輪：Windows MFT H.264 硬體編碼與優化後實測（2026-12-02）
+
+在 `third_party/webrtc-sys` 新增 `MfVideoEncoderFactory` / `MfH264Encoder`（Windows Media Foundation 硬體 H.264 MFT，支援同步與非同步 MFT；偵測到硬體後端時自動優先 H.264，無硬體 GPU 編碼器環境則自動退回軟體 VP9），並進行以下優化：
+- 改用 `PeakConstrainedVBR`（取代 `CBR`）並關閉 B-frame（`AVEncMPVDefaultBPictureCount = 0`），避免突發場景位元率過衝觸發發送端掉幀凍結。
+- `SetRates()` 變更幅度 < 5% 時略過 `ICodecAPI` 寫入。
+- 3 槽可重用 NV12 `IMFSample` / `IMFMediaBuffer` 緩衝池，降低逐幀 COM 配置。
+- 非同步 MFT 輸出以 `MF_EVENT_FLAG_NO_WAIT` 排空佇列事件。
+
+### 實測結果（Windows 12 核、`NVIDIA H.264 Encoder MFT`、`hw_encoder = true`，各 60 秒單次量測）
+
+| 內容 | 編碼／解碼 FPS | 凍結次數（總秒數） | 延遲 p50 / p90 ms | 碼率 kbps | 平均編碼 ms／幀 | 分享端 CPU（單核 %） | 分享端／接收端 GPU Encode／Decode % |
+|---|---|---|---|---|---|---|---|
+| static | **29.7** | **0（0 s）** | **99 / 117** | 241 | 10.09 | **34.3%** | 20.87% / 12.56% |
+| scroll | **29.7** | **0（0 s）** | **115 / 134** | 441 | 10.59 | **41.6%** | 20.22% / 12.58% |
+| motion | **16.7** | **1（0.22 s）** | **98 / 236** | 2419 | **8.55** | **33.3%** | 7.91% / 5.30% |
+
+- 全數通過「分享／顯示／停止／重開／再停止」功能檢查，封包遺失與接收端 `framesDropped` 皆為 0。
+- 與先前軟體 VP8（系統預設）相比：分享端 CPU 降幅約 **62–76%**（`107.5–167.9%` → `33.3–41.6%`），`working set` 減少約 **370–390 MB**，`motion` 影格率由 `5.3 fps` 提升至 `16.7 fps`（`p50/p90` 由 `379/714 ms` 降至 `98/236 ms`）。

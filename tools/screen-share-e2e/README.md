@@ -1,13 +1,13 @@
 # 螢幕分享端對端測試（Windows）
 
-在同一台電腦上啟動兩個 MeetP2P（A 簡報、B 觀看），透過 WebView2 的 DevTools Protocol 操作 UI。
+在同一台電腦上啟動兩個 PrismMeet（A 簡報、B 觀看），透過 WebView2 的 DevTools Protocol 操作 UI。
 
 ```powershell
 pnpm tauri build --no-bundle            # 產生內嵌前端的 release exe
 cd tools/screen-share-e2e
-node scenarios.mjs ..\..\target\release\meetp2p-desktop.exe          # 功能情境
-node run.mjs ..\..\target\release\meetp2p-desktop.exe native 30      # 效能：原生擷取
-node run.mjs ..\..\target\release\meetp2p-desktop.exe system 30      # 效能：系統預設
+node scenarios.mjs ..\..\target\release\PrismMeet.exe          # 功能情境
+node run.mjs ..\..\target\release\PrismMeet.exe native 30      # 效能：原生擷取
+node run.mjs ..\..\target\release\PrismMeet.exe system 30      # 效能：系統預設
 node summarize.cjs                                                    # 彙整 results/*.json
 ```
 
@@ -27,7 +27,7 @@ node summarize.cjs                                                    # 彙整 r
 ffmpeg -f lavfi -i "mandelbrot=s=960x540:rate=30:start_scale=3:end_scale=0.0005" -t 30 \
   -vf "scale=1920:1080:flags=bicubic,hue=h=t*25,noise=alls=6:allf=t+u,format=yuv420p" \
   -c:v libx264 -preset veryfast -crf 20 "$TEMP/meetp2p-e2e/motion.mp4"
-./matrix.sh ../../target/release/meetp2p-desktop.exe 60 10      # 2 條路徑 × 3 種內容 × 3 次
+./matrix.sh ../../target/release/PrismMeet.exe 60 10      # 2 條路徑 × 3 種內容 × 3 次
 node bench-summary.cjs results                                   # 產生 markdown 表格
 ```
 

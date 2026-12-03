@@ -81,7 +81,6 @@ pub fn run() {
             features::native_share::native_share_support,
             features::native_share::native_share_sources,
             features::native_share::native_share_preview,
-            features::native_share::native_share_live_preview,
             features::native_share::native_share_start,
             features::native_share::native_share_offer,
             features::native_share::native_share_answer,
@@ -111,5 +110,5 @@ pub fn run() {
             }
         })
         .run(tauri::generate_context!())
-        .expect("error while running MeetP2P");
+        .expect("error while running PrismMeet");
 }

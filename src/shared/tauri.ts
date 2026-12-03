@@ -258,8 +258,6 @@ export const nativeShareApi = {
   sources: () => invoke<NativeSource[]>("native_share_sources"),
   preview: (kind: NativeSourceKind, sourceId: string | null) =>
     invoke<string | null>("native_share_preview", { kind, sourceId }),
-  livePreview: (afterSeq: number) =>
-    invoke<{ seq: number; data_url: string } | null>("native_share_live_preview", { afterSeq }),
   start: (options: NativeShareStartOptions, onEvent: (ev: NativeShareEvent) => void) => {
     const ch = new Channel<NativeShareEvent>();
     ch.onmessage = onEvent;

@@ -3,6 +3,7 @@ import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import type { UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import ResourcePanel from "@/features/resources/ResourcePanel.vue";
+import SpriteArt from "@/shared/SpriteArt.vue";
 import AudioSink from "@/features/room/AudioSink.vue";
 import DeviceMenu from "@/features/room/DeviceMenu.vue";
 import NativeSourcePicker from "@/features/room/NativeSourcePicker.vue";
@@ -12,10 +13,14 @@ import VoiceBars from "@/features/room/VoiceBars.vue";
 import { useAudioLevels } from "@/features/room/useAudioLevels";
 import { useWebRtcMesh } from "@/features/room/useWebRtcMesh";
 import MIcon from "@/shared/MIcon.vue";
+import BrandMark from "@/shared/BrandMark.vue";
+import SwitchTrack from "@/shared/SwitchTrack.vue";
+import ToggleCard from "@/shared/ToggleCard.vue";
+import PeerAvatar from "@/shared/PeerAvatar.vue";
+import MediaToggle from "@/features/room/MediaToggle.vue";
 import type { MIconName } from "@/shared/icons";
-import { avatarColor, initials } from "@/shared/avatar";
+import { avatarColor } from "@/shared/avatar";
 import {
-  nativeShareApi,
   roomApi,
   type NativeShareSupport,
   type NativeSource,
@@ -92,9 +97,14 @@ const pendingPeers = computed(() =>
   isHost.value ? peers.value.filter((p) => p.status === "waiting_approval") : [],
 );
 
-const clockText = computed(() =>
-  new Intl.DateTimeFormat("zh-TW", { hour: "numeric", minute: "2-digit" }).format(now.value),
-);
+const joinedAt = Date.now();
+const elapsedText = computed(() => {
+  const s = Math.max(0, Math.floor((now.value.getTime() - joinedAt) / 1000));
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const h = Math.floor(s / 3600);
+  const body = `${pad(Math.floor((s % 3600) / 60))}:${pad(s % 60)}`;
+  return h ? `${h}:${body}` : body;
+});
 
 function peerName(peerId: string) {
   if (peerId === props.session.peer_id) return props.session.display_name;
@@ -134,6 +144,8 @@ const tiles = computed(() => {
     mirror: true,
     isSelf: true,
     lowQuality: false,
+    muted: false,
+    canMute: false,
   };
   const others = otherAdmittedPeerIds.value.map((pid) => {
     const media = rtc.remoteMedia.value[pid];
@@ -149,6 +161,8 @@ const tiles = computed(() => {
       mirror: false,
       isSelf: false,
       lowQuality: isLowQuality(pid),
+      muted: mutedPeers.value.has(pid),
+      canMute: true,
     };
   });
   return [self, ...others];
@@ -265,11 +279,11 @@ function toggleMutePeer(peerId: string) {
 }
 
 const panelButtons = computed(
-  (): { kind: PanelKind; icon: MIconName; title: string; badge: number }[] => [
-    { kind: "info", icon: "info", title: "會議詳細資料", badge: 0 },
-    { kind: "people", icon: "people", title: "顯示所有參與者", badge: pendingPeers.value.length },
-    { kind: "chat", icon: "chat", title: "與所有參與者進行即時通訊", badge: unreadChat.value },
-    { kind: "resources", icon: "apps", title: "企業授權資源", badge: 0 },
+  (): { kind: PanelKind; icon: MIconName; label: string; title: string; badge: number }[] => [
+    { kind: "people", icon: "people", label: "成員", title: "參與者", badge: pendingPeers.value.length },
+    { kind: "chat", icon: "chat", label: "聊天", title: "聊天與檔案", badge: unreadChat.value },
+    { kind: "resources", icon: "apps", label: "資源", title: "企業授權資源", badge: 0 },
+    { kind: "info", icon: "info", label: "資訊", title: "會議資訊", badge: 0 },
   ],
 );
 
@@ -353,7 +367,7 @@ onMounted(async () => {
     if (kind === "camera") showToast("攝影機已中斷連線，已自動關閉", "error");
     if (kind === "screen" && reason) showToast(`簡報已停止：${reason}`, "error");
   };
-  clockTimer = setInterval(() => (now.value = new Date()), 10_000);
+  clockTimer = setInterval(() => (now.value = new Date()), 1_000);
   unlisten = await roomApi.onRoomEvent((ev) => {
     switch (ev.event) {
       case "peers_updated":
@@ -429,7 +443,6 @@ onUnmounted(() => {
   if (document.fullscreenElement) void document.exitFullscreen().catch(() => {});
   if (clockTimer) clearInterval(clockTimer);
   if (toastTimer) clearTimeout(toastTimer);
-  if (nativePreviewTimer) clearInterval(nativePreviewTimer);
 });
 
 async function copyTicket() {
@@ -525,44 +538,6 @@ const localPresentationName = computed(() => {
   return `你的簡報（原生擷取：${native.label}${size}）`;
 });
 
-const nativePreviewUrl = ref<string | null>(null);
-let nativePreviewSeq = 0;
-let nativePreviewTimer: ReturnType<typeof setInterval> | null = null;
-let nativePreviewBusy = false;
-
-async function refreshNativePreview() {
-  if (!rtc.nativeScreen.value || nativePreviewBusy) return;
-  nativePreviewBusy = true;
-  try {
-    const frame = await nativeShareApi.livePreview(nativePreviewSeq);
-    if (rtc.nativeScreen.value && frame) {
-      nativePreviewSeq = frame.seq;
-      nativePreviewUrl.value = frame.data_url;
-    }
-  } catch {
-    // Keep last preview frame on transient errors.
-  } finally {
-    nativePreviewBusy = false;
-  }
-}
-
-watch(
-  () => rtc.nativeScreen.value,
-  (native) => {
-    if (nativePreviewTimer) {
-      clearInterval(nativePreviewTimer);
-      nativePreviewTimer = null;
-    }
-    if (!native) {
-      nativePreviewSeq = 0;
-      nativePreviewUrl.value = null;
-      return;
-    }
-    void refreshNativePreview();
-    nativePreviewTimer = setInterval(refreshNativePreview, 66);
-  },
-);
-
 // ---------------------------------------------------------------- screen share (two paths)
 
 const nativeSupport = ref<NativeShareSupport | null>(null);
@@ -638,135 +613,176 @@ async function leave() {
 </script>
 
 <template>
-  <div class="relative flex h-screen flex-col overflow-hidden bg-[#202124] text-[#e8eaed]">
-    <!-- Top bar -->
-    <header class="flex h-14 shrink-0 items-center justify-between px-5">
-      <div class="flex min-w-0 items-center gap-3 text-[15px] font-medium">
-        <span class="shrink-0">{{ clockText }}</span>
-        <span class="h-4 w-px shrink-0 bg-[#5f6368]" />
-        <span class="truncate">{{ session.room_name }}</span>
+  <div class="relative flex h-screen flex-col overflow-hidden bg-ink-950 text-fg">
+    <!-- Status bar -->
+    <header class="flex h-12 shrink-0 items-center gap-3 border-b border-line px-4">
+      <BrandMark :size="22" />
+      <span class="min-w-0 truncate text-sm font-semibold">{{ session.room_name }}</span>
+      <span
+        v-if="isHost"
+        class="hidden shrink-0 items-center gap-1 rounded-md border border-signal/30 px-1.5 py-0.5 font-mono text-[10px] font-medium text-signal sm:flex"
+      >
+        <MIcon name="crown" :size="11" :stroke="2" />
+        HOST
+      </span>
+      <span
+        v-if="rtc.isPresenting.value"
+        class="hidden shrink-0 items-center gap-1.5 rounded-md bg-signal/10 px-2 py-0.5 text-xs text-signal md:flex"
+        :title="
+          rtc.screenAudioMode.value === 'native'
+            ? '分享電腦播放的聲音（不含會議中其他人的聲音）'
+            : rtc.screenAudioMode.value === 'browser'
+              ? '分享瀏覽器擷取的音訊'
+              : (rtc.screenAudioNote.value ?? '只分享畫面')
+        "
+      >
+        <span class="h-1.5 w-1.5 animate-pulse rounded-full bg-signal" />
+        簡報中
+        <MIcon :name="rtc.screenAudioMode.value === 'none' ? 'volume_off' : 'volume'" :size="13" />
+        <span class="text-signal/70">{{ rtc.screenAudioMode.value === "none" ? "未含音訊" : "含電腦音訊" }}</span>
+      </span>
+
+      <div class="ml-auto flex shrink-0 items-center gap-2">
+        <span class="hidden items-center gap-1.5 font-mono text-xs text-fg-muted sm:flex" title="已進行時間">
+          <span class="h-1.5 w-1.5 rounded-full bg-coral" />
+          {{ elapsedText }}
+        </span>
+        <span class="hidden items-center gap-1 font-mono text-[10px] text-fg-faint lg:flex" title="點對點加密直連">
+          <MIcon name="lock" :size="12" />
+          P2P·E2E
+        </span>
+        <button
+          v-if="session.ticket"
+          type="button"
+          class="relative flex h-8 items-center gap-1.5 rounded-lg border border-line-strong px-2.5 text-xs font-medium text-fg-muted transition hover:border-signal/50 hover:text-fg"
+          :title="ticketChanged ? '複製新邀請碼' : '複製邀請碼'"
+          @click="copyTicket"
+        >
+          <MIcon name="link" :size="14" />
+          邀請碼
+          <span v-if="ticketChanged" class="absolute -right-1 -top-1 h-2.5 w-2.5 rounded-full bg-amber ring-2 ring-ink-950" />
+        </button>
         <button
           type="button"
-          class="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-[#bdc1c6] hover:bg-white/10"
-          title="會議詳細資料"
-          @click="togglePanel('info')"
+          class="flex h-8 items-center gap-2 rounded-lg px-1.5 transition hover:bg-white/5"
+          title="參與者"
+          @click="togglePanel('people')"
         >
-          <MIcon name="info" :size="18" />
-        </button>
-        <span
-          v-if="isHost"
-          class="hidden shrink-0 rounded-full bg-[#8ab4f8]/15 px-2.5 py-0.5 text-xs text-[#8ab4f8] sm:inline"
-        >
-          房主
-        </span>
-      </div>
-
-      <button
-        type="button"
-        class="flex items-center gap-2 rounded-full bg-[#3c4043] py-1 pl-1 pr-3 hover:bg-[#4a4e51]"
-        title="顯示所有參與者"
-        @click="togglePanel('people')"
-      >
-        <span class="flex -space-x-2">
-          <span
-            v-for="t in tiles.slice(0, 3)"
-            :key="t.peerId"
-            class="flex h-7 w-7 items-center justify-center rounded-full text-xs font-medium text-white ring-2 ring-[#3c4043]"
-            :style="{ background: avatarColor(t.peerId) }"
-          >
-            {{ initials(t.name) }}
+          <span class="flex -space-x-1.5">
+            <PeerAvatar
+              v-for="t in tiles.slice(0, 3)"
+              :key="t.peerId"
+              :seed="t.peerId"
+              :name="t.name"
+              class="h-6 w-6 rounded-md text-[11px] ring-2 ring-ink-950"
+            />
           </span>
-        </span>
-        <span class="text-sm">{{ tiles.length }}</span>
-      </button>
+          <span class="font-mono text-xs text-fg-muted">{{ tiles.length }}</span>
+        </button>
+      </div>
     </header>
 
-    <!-- Body: stage + side panel -->
-    <div class="flex min-h-0 flex-1 gap-4 px-4">
+    <!-- Body: stage + docked panel -->
+    <div class="relative flex min-h-0 flex-1">
       <!-- Stage -->
-      <section class="min-w-0 flex-1">
+      <section class="relative min-w-0 flex-1 p-3 pb-[84px]">
         <!-- Spotlight layout: someone is presenting -->
         <div v-if="stagePresentation" class="flex h-full gap-3">
           <div
             ref="stageEl"
-            class="group/stage relative min-w-0 flex-1 bg-[#202124]"
+            class="group/stage relative min-w-0 flex-1 bg-ink-950"
             :class="isFullscreen && !fsControlsVisible ? 'cursor-none' : ''"
             @dblclick="!stagePresentation.isLocal && toggleFullscreen()"
             @mousemove="isFullscreen && revealFsControls()"
           >
             <ParticipantTile
               :key="stagePresentation.key"
-              :class="isFullscreen ? 'rounded-none!' : ''"
+              :class="isFullscreen ? 'rounded-none! border-0!' : ''"
               :peer-id="stagePresentation.peerId"
-              :name="stagePresentation.isLocal ? localPresentationName : `${stagePresentation.name}（簡報）`"
+              :name="stagePresentation.isLocal ? localPresentationName : `${stagePresentation.name} 的簡報`"
               :video="stagePresentation.stream"
               fit="contain"
               hide-voice
               :mic-on="true"
               :low-quality="!stagePresentation.isLocal && isLowQuality(stagePresentation.peerId)"
             />
-            <img
-              v-if="stagePresentation.isLocal && !stagePresentation.stream && nativePreviewUrl"
-              :src="nativePreviewUrl"
-              alt="你的簡報預覽"
-              class="pointer-events-none absolute inset-0 h-full w-full rounded-xl object-contain"
-            />
-            <!-- Fullscreen toggle (remote presentations) -->
-            <button
-              v-if="!stagePresentation.isLocal"
-              type="button"
-              class="absolute bottom-3 right-3 flex h-10 w-10 items-center justify-center rounded-full bg-black/60 text-white transition-opacity hover:bg-black/80"
-              :class="
-                isFullscreen
-                  ? fsControlsVisible
-                    ? 'opacity-100'
-                    : 'pointer-events-none opacity-0'
-                  : 'opacity-0 focus-visible:opacity-100 group-hover/stage:opacity-100'
-              "
-              :title="isFullscreen ? '結束全螢幕 (Esc)' : '全螢幕（或按兩下畫面）'"
-              @click.stop="toggleFullscreen"
+            <div
+              v-if="stagePresentation.isLocal && !stagePresentation.stream"
+              class="pointer-events-none absolute inset-0 flex items-center justify-center rounded-xl bg-ink-950"
             >
-              <MIcon :name="isFullscreen ? 'fullscreen_exit' : 'fullscreen'" />
-            </button>
+              <SpriteArt name="presenting" :size="200" />
+            </div>
+            <!-- Stage controls (remote presentations) -->
+            <div v-if="!stagePresentation.isLocal" class="absolute bottom-3 right-3 flex items-center gap-2">
+              <button
+                type="button"
+                class="flex h-9 w-9 items-center justify-center rounded-lg backdrop-blur transition"
+                :class="[
+                  mutedPeers.has(stagePresentation.peerId)
+                    ? 'bg-coral/85 text-white hover:bg-coral'
+                    : 'bg-black/60 text-white hover:bg-black/80',
+                  isFullscreen && !fsControlsVisible ? 'pointer-events-none opacity-0' : 'opacity-100',
+                ]"
+                :title="mutedPeers.has(stagePresentation.peerId) ? '解除靜音' : '將對方靜音'"
+                :aria-label="mutedPeers.has(stagePresentation.peerId) ? '解除靜音' : '將對方靜音'"
+                @click.stop="toggleMutePeer(stagePresentation.peerId)"
+              >
+                <MIcon :name="mutedPeers.has(stagePresentation.peerId) ? 'volume_off' : 'volume'" :size="18" />
+              </button>
+              <button
+                type="button"
+                class="flex h-9 w-9 items-center justify-center rounded-lg bg-black/60 text-white backdrop-blur transition-opacity hover:bg-black/80"
+                :class="
+                  isFullscreen
+                    ? fsControlsVisible
+                      ? 'opacity-100'
+                      : 'pointer-events-none opacity-0'
+                    : 'opacity-0 focus-visible:opacity-100 group-hover/stage:opacity-100'
+                "
+                :title="isFullscreen ? '結束全螢幕 (Esc)' : '全螢幕（或按兩下畫面）'"
+                @click.stop="toggleFullscreen"
+              >
+                <MIcon :name="isFullscreen ? 'fullscreen_exit' : 'fullscreen'" :size="18" />
+              </button>
+            </div>
             <div
               v-if="isFullscreen"
-              class="absolute left-1/2 top-4 -translate-x-1/2 rounded-full bg-black/60 px-4 py-2 text-sm text-white transition-opacity"
+              class="absolute left-1/2 top-4 -translate-x-1/2 rounded-lg bg-black/60 px-3 py-1.5 text-sm text-white backdrop-blur transition-opacity"
               :class="fsControlsVisible ? 'opacity-100' : 'opacity-0'"
             >
-              {{ stagePresentation.name }} 的簡報 · 按 Esc 結束全螢幕
+              {{ stagePresentation.name }} 的簡報 · <span class="font-mono text-xs text-white/60">ESC</span> 結束全螢幕
             </div>
 
-            <div
-              v-if="stagePresentation.isLocal"
-              class="absolute inset-x-0 top-0 flex items-center justify-center p-3"
-            >
-              <div class="flex items-center gap-3 rounded-full bg-[#202124]/90 py-1.5 pl-4 pr-1.5 text-sm shadow-lg">
-                <MIcon name="present" :size="18" class="text-[#8ab4f8]" />
+            <div v-if="stagePresentation.isLocal" class="absolute inset-x-0 top-0 flex justify-center p-3">
+              <div
+                class="flex items-center gap-3 rounded-xl border border-signal/30 bg-ink-900/95 py-1.5 pl-3 pr-1.5 text-sm shadow-lg backdrop-blur"
+              >
+                <span class="h-2 w-2 animate-pulse rounded-full bg-signal" />
                 你正在向所有人簡報{{ rtc.screenAudioMode.value === "none" ? "（未含音訊）" : "" }}
                 <button
                   type="button"
-                  class="rounded-full bg-[#8ab4f8] px-4 py-1.5 text-sm font-medium text-[#202124] hover:bg-[#aecbfa]"
+                  class="btn-primary rounded-lg px-3 py-1 text-sm"
                   @click="toggleScreenShare"
                 >
-                  停止簡報
+                  停止
                 </button>
               </div>
             </div>
           </div>
 
           <!-- Filmstrip -->
-          <div class="hidden w-60 shrink-0 flex-col gap-3 overflow-y-auto md:flex">
+          <div class="hidden w-56 shrink-0 flex-col gap-2 overflow-y-auto md:flex">
             <button
               v-for="p in presentations.filter((x) => x.key !== stagePresentation?.key)"
               :key="`pres-${p.key}`"
               type="button"
-              class="aspect-video w-full shrink-0 rounded-xl ring-[#8ab4f8] hover:ring-2"
+              class="aspect-video w-full shrink-0 rounded-xl outline-signal hover:outline-2"
               title="切換為主畫面"
               @click="pinnedPresentation = p.key"
             >
               <ParticipantTile
                 :peer-id="p.peerId"
-                :name="p.isLocal ? '你的簡報' : `${p.name}（簡報）`"
+                :name="p.isLocal ? '你的簡報' : `${p.name} 的簡報`"
                 :video="p.stream"
                 fit="contain"
                 hide-voice
@@ -775,7 +791,7 @@ async function leave() {
               />
             </button>
             <div v-for="t in tiles" :key="t.peerId" class="aspect-video w-full shrink-0">
-              <ParticipantTile v-bind="t" compact />
+              <ParticipantTile v-bind="t" compact @toggle-mute="toggleMutePeer(t.peerId)" />
             </div>
           </div>
         </div>
@@ -783,7 +799,7 @@ async function leave() {
         <!-- Grid layout -->
         <div
           v-else
-          class="grid h-full auto-rows-fr gap-3"
+          class="grid h-full auto-rows-fr gap-2"
           :style="{ gridTemplateColumns: `repeat(${gridCols}, minmax(0, 1fr))` }"
         >
           <ParticipantTile
@@ -791,65 +807,241 @@ async function leave() {
             :key="t.peerId"
             v-bind="t"
             :compact="tiles.length > 4"
+            @toggle-mute="toggleMutePeer(t.peerId)"
           />
+        </div>
+
+        <!-- Floating dock -->
+        <nav
+          class="absolute bottom-3 left-1/2 z-10 flex max-w-[calc(100%-1.5rem)] -translate-x-1/2 items-center gap-1 overflow-x-auto rounded-2xl border border-line-strong bg-ink-900/90 p-1.5 shadow-2xl shadow-black/50 backdrop-blur"
+          aria-label="會議控制"
+        >
+          <MediaToggle
+            :on="rtc.isMicEnabled.value"
+            icon="mic"
+            off-icon="mic_off"
+            label="麥克風"
+            menu-title="音訊裝置"
+            :menu-open="deviceMenu === 'audio'"
+            :level="selfSpeaking ? selfLevel : null"
+            @toggle="toggleMic"
+            @menu="openDeviceMenu('audio')"
+          />
+          <MediaToggle
+            :on="rtc.isCameraEnabled.value"
+            icon="videocam"
+            off-icon="videocam_off"
+            label="攝影機"
+            menu-title="視訊裝置與螢幕擷取方式"
+            :menu-open="deviceMenu === 'video'"
+            @toggle="toggleCamera"
+            @menu="openDeviceMenu('video')"
+          />
+
+          <button
+            type="button"
+            class="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl transition"
+            :class="
+              rtc.isPresenting.value
+                ? 'btn-primary'
+                : 'text-fg hover:bg-white/5'
+            "
+            :title="rtc.isPresenting.value ? '停止簡報' : '分享螢幕'"
+            :disabled="startingShare"
+            @click="toggleScreenShare"
+          >
+            <MIcon :name="rtc.isPresenting.value ? 'stop_present' : 'present'" />
+          </button>
+
+          <span class="mx-1 h-7 w-px shrink-0 bg-line-strong" />
+
+          <button
+            v-for="b in panelButtons"
+            :key="b.kind"
+            type="button"
+            class="relative flex h-11 w-11 shrink-0 items-center justify-center rounded-xl transition"
+            :class="panel === b.kind ? 'bg-white/10 text-signal' : 'btn-ghost'"
+            :title="b.title"
+            @click="togglePanel(b.kind)"
+          >
+            <MIcon :name="b.icon" />
+            <span
+              v-if="b.badge"
+              class="count-badge absolute right-1 top-1"
+            >
+              {{ b.badge > 99 ? "99+" : b.badge }}
+            </span>
+          </button>
+
+          <span class="mx-1 h-7 w-px shrink-0 bg-line-strong" />
+
+          <button
+            type="button"
+            class="flex h-11 shrink-0 items-center gap-2 rounded-xl bg-coral px-4 text-sm font-semibold text-ink-950 transition hover:bg-coral-hover"
+            title="離開會議"
+            @click="leave"
+          >
+            <MIcon name="leave" :size="18" :stroke="2" />
+            離開
+          </button>
+        </nav>
+
+        <DeviceMenu
+          v-if="deviceMenu"
+          :kind="deviceMenu"
+          :audio-inputs="rtc.audioInputs.value"
+          :audio-outputs="rtc.audioOutputs.value"
+          :video-inputs="rtc.videoInputs.value"
+          :selected="rtc.prefs.value"
+          :mic-on="rtc.isMicEnabled.value"
+          :mic-level="selfLevel"
+          :capture-mode="screenCaptureMode"
+          :native-support="nativeSupport"
+          :presenting="rtc.isPresenting.value"
+          @select="selectDevice"
+          @capture-mode="setCaptureMode"
+          @close="deviceMenu = null"
+        />
+
+        <!-- Admit request (host) -->
+        <div
+          v-if="pendingPeers.length && panel !== 'people'"
+          class="absolute bottom-[84px] left-3 z-30 surface-pop w-80 overflow-hidden rounded-2xl"
+        >
+          <div class="flex items-center gap-3 p-4">
+            <PeerAvatar :seed="pendingPeers[0].peer_id" :name="pendingPeers[0].display_name" class="h-10 w-10 rounded-xl" />
+            <div class="min-w-0 text-sm">
+              <div class="truncate font-medium">{{ pendingPeers[0].display_name }}</div>
+              <div class="text-fg-muted">
+                請求加入<template v-if="pendingPeers.length > 1">（還有 {{ pendingPeers.length - 1 }} 人）</template>
+              </div>
+            </div>
+          </div>
+          <div class="flex gap-2 border-t border-line p-2 text-sm font-medium">
+            <button
+              v-if="pendingPeers.length > 1"
+              type="button"
+              class="btn-ghost mr-auto rounded-lg px-3 py-2"
+              @click="panel = 'people'"
+            >
+              查看全部
+            </button>
+            <button
+              type="button"
+              class="btn-ghost rounded-lg px-3 py-2"
+              :class="pendingPeers.length > 1 ? '' : 'ml-auto'"
+              @click="roomApi.revokePeer(pendingPeers[0].peer_id)"
+            >
+              拒絕
+            </button>
+            <button
+              type="button"
+              class="btn-primary rounded-lg px-4 py-2"
+              @click="roomApi.admitPeer(pendingPeers[0].peer_id)"
+            >
+              允許
+            </button>
+          </div>
+        </div>
+
+        <!-- Echo hint while presenting computer audio with the mic on -->
+        <div
+          v-if="showEchoHint"
+          class="absolute bottom-[84px] right-3 z-30 surface-pop w-[min(360px,calc(100%-1.5rem))] rounded-2xl p-4 text-sm"
+        >
+          <div class="flex items-start gap-3">
+            <span class="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-amber/15 text-amber">
+              <MIcon name="volume" :size="18" />
+            </span>
+            <div class="flex-1 leading-relaxed">
+              <p class="font-medium">你正在分享電腦音訊</p>
+              <p class="mt-1 text-fg-muted">
+                喇叭播出的聲音會被麥克風再收一次，其他人會聽到回音。請戴耳機，或在不說話時將麥克風靜音。
+              </p>
+            </div>
+          </div>
+          <div class="mt-3 flex justify-end gap-2 font-medium">
+            <button
+              type="button"
+              class="btn-ghost rounded-lg px-3 py-2"
+              @click="echoHintDismissed = true"
+            >
+              我有戴耳機
+            </button>
+            <button
+              type="button"
+              class="btn-primary rounded-lg px-3 py-2"
+              @click="muteMicForPresentation"
+            >
+              將麥克風靜音
+            </button>
+          </div>
         </div>
       </section>
 
-      <!-- Side panel -->
+      <!-- Docked side panel -->
       <transition
-        enter-from-class="translate-x-8 opacity-0"
+        enter-from-class="translate-x-6 opacity-0"
         enter-active-class="transition duration-200 ease-out"
-        leave-to-class="translate-x-8 opacity-0"
+        leave-to-class="translate-x-6 opacity-0"
         leave-active-class="transition duration-150 ease-in"
       >
         <aside
           v-if="panel"
-          class="absolute top-14 bottom-20 right-4 z-20 flex w-[min(360px,calc(100vw-2rem))] flex-col overflow-hidden rounded-2xl bg-white text-[#202124] shadow-2xl lg:static lg:inset-auto"
+          class="absolute inset-y-0 right-0 z-20 flex w-[min(360px,100vw)] flex-col border-l border-line bg-ink-900 shadow-2xl shadow-black/60 lg:static lg:shadow-none"
         >
-          <div class="flex h-16 shrink-0 items-center justify-between pl-6 pr-3">
-            <h2 class="text-lg">
-              {{
-                panel === "info"
-                  ? "會議詳細資料"
-                  : panel === "people"
-                    ? "參與者"
-                    : panel === "chat"
-                      ? "會議中的訊息"
-                      : "企業授權資源"
-              }}
-            </h2>
+          <div class="flex h-12 shrink-0 items-stretch border-b border-line pl-2 pr-1">
+            <button
+              v-for="b in panelButtons"
+              :key="b.kind"
+              type="button"
+              class="relative flex items-center gap-1.5 px-2.5 text-[13px] font-medium transition"
+              :class="panel === b.kind ? 'text-fg' : 'text-fg-faint hover:text-fg-muted'"
+              @click="panel = b.kind"
+            >
+              {{ b.label }}
+              <span
+                v-if="b.badge"
+                class="count-badge"
+              >
+                {{ b.badge > 99 ? "99+" : b.badge }}
+              </span>
+              <span v-if="panel === b.kind" class="absolute inset-x-2.5 -bottom-px h-0.5 rounded-full bg-signal" />
+            </button>
             <button
               type="button"
-              class="flex h-10 w-10 items-center justify-center rounded-full text-[#5f6368] hover:bg-black/5"
+              class="btn-ghost my-auto ml-auto h-8 w-8 rounded-lg"
               title="關閉"
               @click="panel = null"
             >
-              <MIcon name="close" />
+              <MIcon name="close" :size="18" />
             </button>
           </div>
 
           <!-- Info -->
-          <div v-if="panel === 'info'" class="flex-1 overflow-y-auto px-6 pb-6 text-sm">
-            <h3 class="font-medium">加入資訊</h3>
-            <template v-if="session.ticket">
-              <p
-                class="mt-2 break-all rounded-lg bg-[#f1f3f4] p-3 font-mono text-xs leading-relaxed text-[#3c4043]"
-              >
-                {{ session.ticket }}
-              </p>
-              <button
-                type="button"
-                class="mt-3 flex items-center gap-2 rounded-full px-3 py-2 font-medium text-[#1a73e8] hover:bg-[#1a73e8]/10"
-                @click="copyTicket"
-              >
-                <MIcon name="copy" :size="18" />
-                {{ ticketChanged ? "複製新的邀請碼" : "複製邀請碼" }}
-              </button>
-            </template>
-            <p v-else class="mt-2 text-[#5f6368]">只有房主能邀請新成員，請向房主索取邀請碼。</p>
+          <div v-if="panel === 'info'" class="flex-1 space-y-5 overflow-y-auto p-4 text-sm">
+            <section>
+              <h3 class="caption">邀請碼</h3>
+              <template v-if="session.ticket">
+                <p
+                  class="mt-2 max-h-40 overflow-y-auto break-all rounded-xl border border-line bg-ink-950 p-3 font-mono text-[11px] leading-relaxed text-fg-muted"
+                >
+                  {{ session.ticket }}
+                </p>
+                <button
+                  type="button"
+                  class="btn-primary mt-2 w-full rounded-lg py-2"
+                  @click="copyTicket"
+                >
+                  <MIcon name="copy" :size="16" :stroke="2" />
+                  {{ ticketChanged ? "複製新的邀請碼" : "複製邀請碼" }}
+                </button>
+              </template>
+              <p v-else class="mt-2 text-fg-muted">只有房主能邀請新成員，請向房主索取邀請碼。</p>
+            </section>
 
-            <div class="mt-6 flex gap-3 rounded-lg bg-[#e8f0fe] p-3 text-xs leading-relaxed text-[#174ea6]">
-              <MIcon name="lock" :size="18" />
+            <section class="flex gap-3 rounded-xl border border-line bg-ink-850 p-3 text-xs leading-relaxed text-fg-muted">
+              <MIcon name="shield" :size="18" class="text-signal" />
               <span>
                 {{
                   autoAdmit
@@ -857,72 +1049,58 @@ async function leave() {
                     : "點對點加密直連，不經過任何伺服器。新成員需由房主核准才能加入。"
                 }}
               </span>
-            </div>
-            <label
+            </section>
+
+            <ToggleCard
               v-if="isHost"
-              class="mt-4 flex cursor-pointer items-start gap-2.5 rounded-lg border border-[#dadce0] p-3 text-xs text-[#3c4043] hover:bg-[#f8f9fa]"
-            >
-              <input
-                :checked="autoAdmit"
-                type="checkbox"
-                class="mt-0.5 h-4 w-4 rounded border-[#80868b] text-[#1a73e8] focus:ring-[#1a73e8]"
-                @change="toggleAutoAdmit(($event.target as HTMLInputElement).checked)"
-              />
-              <span>自動允許加入（持有邀請碼即可直接進入，無需手動核准）</span>
-            </label>
+              :on="autoAdmit"
+              title="自動允許加入"
+              detail="持有邀請碼即可直接進入，無需手動核准"
+              @toggle="toggleAutoAdmit(!autoAdmit)"
+            />
           </div>
 
           <!-- People -->
           <div v-else-if="panel === 'people'" class="flex-1 overflow-y-auto pb-4 text-sm">
-            <div v-if="session.ticket" class="space-y-2.5 px-4 pb-3">
+            <div v-if="session.ticket" class="space-y-2 p-4 pb-2">
               <button
                 type="button"
-                class="flex w-full items-center justify-center gap-2 rounded-full border border-[#dadce0] py-2 font-medium text-[#1a73e8] hover:bg-[#1a73e8]/5"
+                class="flex w-full items-center justify-center gap-2 rounded-lg border border-line-strong py-2 font-medium text-fg transition hover:border-signal/50"
                 @click="copyTicket"
               >
-                <MIcon name="person_add" :size="18" />
-                新增參與者（複製邀請碼）
+                <MIcon name="person_add" :size="16" />
+                邀請成員（複製邀請碼）
               </button>
-              <label
+              <button
                 v-if="isHost"
-                class="flex cursor-pointer items-center gap-2 rounded-lg bg-[#f8f9fa] px-3 py-2 text-xs text-[#3c4043]"
+                type="button"
+                role="switch"
+                :aria-checked="autoAdmit"
+                class="flex w-full items-center gap-3 rounded-lg px-1 py-1.5 text-left text-xs text-fg-muted"
+                @click="toggleAutoAdmit(!autoAdmit)"
               >
-                <input
-                  :checked="autoAdmit"
-                  type="checkbox"
-                  class="h-4 w-4 rounded border-[#80868b] text-[#1a73e8] focus:ring-[#1a73e8]"
-                  @change="toggleAutoAdmit(($event.target as HTMLInputElement).checked)"
-                />
-                <span>自動允許加入（免逐一核准）</span>
-              </label>
+                <SwitchTrack :on="autoAdmit" />
+                自動允許加入（免逐一核准）
+              </button>
             </div>
 
             <template v-if="pendingPeers.length">
-              <h3 class="px-6 pb-1 pt-2 text-xs font-medium uppercase tracking-wide text-[#5f6368]">
-                等待加入 ({{ pendingPeers.length }})
+              <h3 class="px-4 pb-1 pt-3 caption text-amber">
+                等待加入 · {{ pendingPeers.length }}
               </h3>
-              <div
-                v-for="p in pendingPeers"
-                :key="p.peer_id"
-                class="flex items-center gap-3 px-6 py-2"
-              >
-                <span
-                  class="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-sm text-white"
-                  :style="{ background: avatarColor(p.peer_id) }"
-                >
-                  {{ initials(p.display_name) }}
-                </span>
+              <div v-for="p in pendingPeers" :key="p.peer_id" class="flex items-center gap-3 px-4 py-2">
+                <PeerAvatar :seed="p.peer_id" :name="p.display_name" class="h-8 w-8 rounded-lg text-sm" />
                 <span class="min-w-0 flex-1 truncate">{{ p.display_name }}</span>
                 <button
                   type="button"
-                  class="rounded-full px-3 py-1.5 text-xs font-medium text-[#1a73e8] hover:bg-[#1a73e8]/10"
+                  class="btn-ghost rounded-md px-2.5 py-1.5 text-xs font-medium"
                   @click="roomApi.revokePeer(p.peer_id)"
                 >
                   拒絕
                 </button>
                 <button
                   type="button"
-                  class="rounded-full bg-[#1a73e8] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#1967d2]"
+                  class="btn-primary rounded-md px-2.5 py-1.5 text-xs"
                   @click="roomApi.admitPeer(p.peer_id)"
                 >
                   允許
@@ -930,118 +1108,115 @@ async function leave() {
               </div>
             </template>
 
-            <h3 class="px-6 pb-1 pt-3 text-xs font-medium uppercase tracking-wide text-[#5f6368]">
-              會議中 ({{ admittedPeers.length || 1 }})
+            <h3 class="px-4 pb-1 pt-3 caption">
+              會議中 · {{ admittedPeers.length || 1 }}
             </h3>
             <div
               v-for="t in tiles"
               :key="t.peerId"
-              class="group flex items-center gap-3 px-6 py-2 hover:bg-[#f1f3f4]"
+              class="group flex items-center gap-3 px-4 py-2 hover:bg-white/[0.03]"
             >
-              <span
-                class="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-sm text-white"
-                :style="{ background: avatarColor(t.peerId) }"
-              >
-                {{ initials(t.name) }}
-              </span>
+              <PeerAvatar :seed="t.peerId" :name="t.name" class="h-8 w-8 rounded-lg text-sm" />
               <div class="min-w-0 flex-1">
-                <div class="truncate">
-                  {{ t.name }}<span v-if="t.isSelf" class="text-[#5f6368]">（你）</span>
-                </div>
-                <div
-                  v-if="peers.find((p) => p.peer_id === t.peerId)?.role === 'host'"
-                  class="text-xs text-[#5f6368]"
-                >
-                  會議主辦人
+                <div class="flex items-center gap-1.5">
+                  <span class="truncate">{{ t.name }}</span>
+                  <span v-if="t.isSelf" class="shrink-0 font-mono text-[10px] text-fg-faint">YOU</span>
+                  <MIcon
+                    v-if="peers.find((p) => p.peer_id === t.peerId)?.role === 'host'"
+                    name="crown"
+                    :size="13"
+                    class="shrink-0 text-signal"
+                  />
                 </div>
               </div>
-              <span v-if="t.lowQuality" class="text-[#e37400]" title="頻寬不足，已自動降畫質保語音">
+              <span v-if="t.lowQuality" class="text-amber" title="頻寬不足，已自動降畫質保語音">
                 <MIcon name="signal_low" :size="16" />
               </span>
-              <span class="text-[#5f6368]" :title="t.micOn ? '麥克風開啟' : '麥克風關閉'">
+              <span :title="t.micOn ? '麥克風開啟' : '麥克風關閉'">
                 <VoiceBars v-if="t.micOn" :level="t.level" :active="t.speaking" size="sm" tone="light" />
-                <MIcon v-else name="mic_off" :size="18" />
+                <MIcon v-else name="mic_off" :size="16" class="text-coral" />
               </span>
               <button
                 v-if="!t.isSelf"
                 type="button"
-                class="rounded-full px-2 py-1 text-xs transition"
+                class="flex h-7 w-7 items-center justify-center rounded-md transition"
                 :class="
                   mutedPeers.has(t.peerId)
-                    ? 'bg-[#fce8e6] text-[#d93025] hover:bg-[#fad2cf]'
-                    : 'text-[#5f6368] hover:bg-[#e8eaed]'
+                    ? 'bg-coral/15 text-coral hover:bg-coral/25'
+                    : 'text-fg-faint hover:bg-white/5 hover:text-fg'
                 "
                 :title="mutedPeers.has(t.peerId) ? '解除靜音' : '將對方靜音'"
                 @click="toggleMutePeer(t.peerId)"
               >
-                {{ mutedPeers.has(t.peerId) ? "已靜音" : "靜音" }}
+                <MIcon :name="mutedPeers.has(t.peerId) ? 'volume_off' : 'volume'" :size="15" />
               </button>
               <button
                 v-if="isHost && !t.isSelf"
                 type="button"
-                class="hidden rounded-full px-2 py-1 text-xs text-[#d93025] hover:bg-[#d93025]/10 group-hover:block"
+                class="hidden h-7 w-7 items-center justify-center rounded-md text-coral hover:bg-coral/10 group-hover:flex"
+                title="移除"
                 @click="roomApi.revokePeer(t.peerId)"
               >
-                移除
+                <MIcon name="user_x" :size="15" />
               </button>
             </div>
           </div>
 
           <!-- Chat -->
           <template v-else-if="panel === 'chat'">
-            <p class="mx-4 rounded-lg bg-[#f1f3f4] p-3 text-xs leading-relaxed text-[#3c4043]">
-              訊息與檔案只會傳給目前在會議中的參與者，並在所有人離開後消失。
-            </p>
-            <div ref="chatScroller" class="flex-1 space-y-4 overflow-y-auto px-6 py-4 text-sm">
+            <div ref="chatScroller" class="flex-1 space-y-4 overflow-y-auto px-4 py-4 text-sm">
+              <div v-if="messages.length === 0" class="flex h-full flex-col items-center justify-center text-center">
+                <SpriteArt name="chat-empty" :size="140" />
+                <p class="mt-2 max-w-60 text-xs leading-relaxed text-fg-faint">
+                  訊息與檔案只會傳給目前在會議中的參與者，並在所有人離開後消失。
+                </p>
+              </div>
               <div v-for="(m, i) in messages" :key="i">
-                <template v-if="m.kind === 'system'">
-                  <div class="rounded-lg bg-[#fef7e0] p-2.5 text-xs leading-relaxed text-[#b06000]">
-                    {{ m.text }}
-                  </div>
-                </template>
+                <div
+                  v-if="m.kind === 'system'"
+                  class="border-l-2 border-amber bg-amber/5 py-2 pl-3 pr-2 text-xs leading-relaxed text-amber"
+                >
+                  {{ m.text }}
+                </div>
                 <template v-else>
                   <div class="flex items-baseline gap-2">
-                    <span class="font-medium">{{ m.from }}</span>
-                    <span class="text-xs text-[#5f6368]">{{ formatTime(m.at) }}</span>
+                    <span class="font-semibold" :style="{ color: avatarColor(m.from) }">{{ m.from }}</span>
+                    <span class="font-mono text-[10px] text-fg-faint">{{ formatTime(m.at) }}</span>
                   </div>
-                  <p v-if="m.kind === 'text'" class="mt-0.5 whitespace-pre-wrap break-words text-[#3c4043]">
-                    {{ m.text }}
-                  </p>
-                  <div v-else class="mt-1.5 rounded-xl border border-[#dadce0] p-3">
+                  <p v-if="m.kind === 'text'" class="mt-0.5 whitespace-pre-wrap break-words text-fg/90">{{ m.text }}</p>
+                  <div v-else class="mt-1.5 rounded-xl border border-line bg-ink-850 p-3">
                     <div class="flex items-center gap-3">
-                      <span class="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-[#e8f0fe] text-[#1a73e8]">
-                        <MIcon name="file" :size="20" />
+                      <span class="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-signal/10 text-signal">
+                        <MIcon name="file" :size="18" />
                       </span>
                       <div class="min-w-0 flex-1">
                         <div class="truncate font-medium" :title="m.filename">{{ m.filename }}</div>
-                        <div class="text-xs text-[#5f6368]">{{ formatBytes(m.sizeBytes) }}</div>
+                        <div class="font-mono text-[11px] text-fg-faint">{{ formatBytes(m.sizeBytes) }}</div>
                       </div>
                       <button
                         type="button"
-                        class="flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-[#1a73e8] hover:bg-[#1a73e8]/10"
+                        class="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-fg-muted hover:bg-white/5 hover:text-signal"
                         title="下載"
                         @click="downloadFile(m)"
                       >
-                        <MIcon name="download" :size="20" />
+                        <MIcon name="download" :size="18" />
                       </button>
                     </div>
                     <div v-if="transfers[m.id]" class="mt-2 text-xs">
-                      <div v-if="transfers[m.id].error" class="text-[#d93025]">
-                        {{ transfers[m.id].error }}
-                      </div>
-                      <div v-else-if="transfers[m.id].done" class="break-all text-[#188038]">
+                      <div v-if="transfers[m.id].error" class="text-coral">{{ transfers[m.id].error }}</div>
+                      <div v-else-if="transfers[m.id].done" class="break-all text-signal">
                         已儲存：{{ transfers[m.id].savedPath }}
                       </div>
                       <div v-else>
-                        <div class="h-1 overflow-hidden rounded-full bg-[#e8eaed]">
+                        <div class="h-1 overflow-hidden rounded-full bg-ink-700">
                           <div
-                            class="h-full bg-[#1a73e8] transition-all"
+                            class="h-full bg-signal transition-all"
                             :style="{
                               width: `${transfers[m.id].total ? (transfers[m.id].transferred / transfers[m.id].total) * 100 : 0}%`,
                             }"
                           />
                         </div>
-                        <div class="mt-1 text-[#5f6368]">
+                        <div class="mt-1 font-mono text-[11px] text-fg-faint">
                           {{ formatBytes(transfers[m.id].transferred) }} / {{ formatBytes(transfers[m.id].total) }}
                         </div>
                       </div>
@@ -1050,34 +1225,42 @@ async function leave() {
                 </template>
               </div>
             </div>
-            <form class="m-4 mt-0 flex items-center gap-1 rounded-full bg-[#f1f3f4] py-1 pl-1 pr-1" @submit.prevent="sendChat">
+            <form
+              class="m-3 mt-0 flex items-center gap-1 field rounded-xl p-1"
+              @submit.prevent="sendChat"
+            >
               <button
                 type="button"
-                class="flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-[#5f6368] hover:bg-black/5"
+                class="btn-ghost h-8 w-8 shrink-0 rounded-lg"
                 title="分享檔案（任意大小，按需串流傳輸）"
                 @click="pickAndShareFile"
               >
-                <MIcon name="attach" :size="20" />
+                <MIcon name="attach" :size="18" />
               </button>
               <input
                 v-model="chatInput"
                 placeholder="傳送訊息"
-                class="min-w-0 flex-1 bg-transparent px-1 py-2 text-sm text-[#202124] placeholder:text-[#5f6368] focus:outline-none"
+                class="min-w-0 flex-1 bg-transparent px-1 py-1.5 text-sm focus:outline-none"
               />
               <button
                 type="submit"
                 :disabled="!chatInput.trim()"
-                class="flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-[#1a73e8] hover:bg-[#1a73e8]/10 disabled:text-[#bdc1c6] disabled:hover:bg-transparent"
+                class="btn-primary h-8 w-8 shrink-0 rounded-lg disabled:bg-transparent disabled:text-fg-faint disabled:opacity-100"
                 title="傳送"
               >
-                <MIcon name="send" :size="20" />
+                <MIcon name="send" :size="16" :stroke="2" />
               </button>
             </form>
           </template>
 
           <!-- Resources -->
-          <div v-else class="flex-1 overflow-y-auto px-4 pb-4">
+          <div v-else class="flex-1 overflow-y-auto p-4">
+            <div v-if="!isHost && resources.length === 0" class="flex flex-col items-center pt-6 text-center">
+              <SpriteArt name="resources-empty" :size="140" />
+              <p class="mt-2 text-xs text-fg-faint">尚未獲得房主授權任何企業資源</p>
+            </div>
             <ResourcePanel
+              v-else
               :session="session"
               :peers="peers"
               :granted-resources="resources"
@@ -1088,146 +1271,6 @@ async function leave() {
       </transition>
     </div>
 
-    <!-- Bottom control bar -->
-    <footer class="grid h-20 shrink-0 grid-cols-[1fr_auto_1fr] items-center px-5">
-      <div class="hidden min-w-0 items-center gap-2 truncate text-sm text-[#bdc1c6] md:flex">
-        <template v-if="rtc.isPresenting.value">
-          <MIcon name="present" :size="18" class="text-[#8ab4f8]" />
-          你正在簡報
-          <span
-            class="flex items-center gap-1 rounded-full px-2 py-0.5 text-xs"
-            :class="
-              rtc.screenAudioMode.value === 'none'
-                ? 'bg-[#5f6368]/40 text-[#bdc1c6]'
-                : 'bg-[#8ab4f8]/15 text-[#8ab4f8]'
-            "
-            :title="
-              rtc.screenAudioMode.value === 'native'
-                ? '分享電腦播放的聲音（不含會議中其他人的聲音）'
-                : rtc.screenAudioMode.value === 'browser'
-                  ? '分享瀏覽器擷取的音訊'
-                  : (rtc.screenAudioNote.value ?? '只分享畫面')
-            "
-          >
-            <MIcon :name="rtc.screenAudioMode.value === 'none' ? 'volume_off' : 'volume'" :size="14" />
-            {{ rtc.screenAudioMode.value === "none" ? "未含音訊" : "含電腦音訊" }}
-          </span>
-        </template>
-      </div>
-
-      <div class="col-start-2 flex items-center gap-2 sm:gap-3">
-        <!-- Mic: device caret + toggle -->
-        <div class="flex items-center rounded-full bg-[#333537]">
-          <button
-            type="button"
-            class="flex h-12 w-8 items-center justify-center rounded-l-full pl-1 text-[#e8eaed] hover:bg-white/10"
-            :class="deviceMenu === 'audio' ? 'bg-white/10' : ''"
-            title="音訊設定"
-            @click="openDeviceMenu('audio')"
-          >
-            <MIcon name="expand_less" :size="20" />
-          </button>
-          <button
-            type="button"
-            class="relative flex h-12 w-12 items-center justify-center rounded-full transition-[background-color,box-shadow] duration-100"
-            :class="
-              rtc.isMicEnabled.value
-                ? 'bg-[#3c4043] text-white hover:bg-[#4a4e51]'
-                : 'bg-[#f9dedc] text-[#410e0b] hover:bg-[#f6cdc9]'
-            "
-            :style="
-              selfSpeaking
-                ? { boxShadow: `0 0 0 ${(2 + selfLevel * 5).toFixed(1)}px rgba(138,180,248,.55)` }
-                : undefined
-            "
-            :title="rtc.isMicEnabled.value ? '關閉麥克風' : '開啟麥克風'"
-            @click="toggleMic"
-          >
-            <MIcon :name="rtc.isMicEnabled.value ? 'mic' : 'mic_off'" />
-          </button>
-        </div>
-
-        <!-- Camera: device caret + toggle -->
-        <div class="flex items-center rounded-full bg-[#333537]">
-          <button
-            type="button"
-            class="flex h-12 w-8 items-center justify-center rounded-l-full pl-1 text-[#e8eaed] hover:bg-white/10"
-            :class="deviceMenu === 'video' ? 'bg-white/10' : ''"
-            title="視訊設定"
-            @click="openDeviceMenu('video')"
-          >
-            <MIcon name="expand_less" :size="20" />
-          </button>
-          <button
-            type="button"
-            class="flex h-12 w-12 items-center justify-center rounded-full transition"
-            :class="
-              rtc.isCameraEnabled.value
-                ? 'bg-[#3c4043] text-white hover:bg-[#4a4e51]'
-                : 'bg-[#f9dedc] text-[#410e0b] hover:bg-[#f6cdc9]'
-            "
-            :title="rtc.isCameraEnabled.value ? '關閉攝影機' : '開啟攝影機'"
-            @click="toggleCamera"
-          >
-            <MIcon :name="rtc.isCameraEnabled.value ? 'videocam' : 'videocam_off'" />
-          </button>
-        </div>
-
-        <button
-          type="button"
-          class="flex h-12 w-12 items-center justify-center rounded-full transition"
-          :class="
-            rtc.isPresenting.value
-              ? 'bg-[#8ab4f8] text-[#202124] hover:bg-[#aecbfa]'
-              : 'bg-[#3c4043] text-white hover:bg-[#4a4e51]'
-          "
-          :title="rtc.isPresenting.value ? '停止簡報' : '分享螢幕'"
-          :disabled="startingShare"
-          @click="toggleScreenShare"
-        >
-          <MIcon :name="rtc.isPresenting.value ? 'stop_present' : 'present'" />
-        </button>
-        <button
-          v-if="session.ticket"
-          type="button"
-          class="relative flex h-12 w-12 items-center justify-center rounded-full bg-[#3c4043] text-white transition hover:bg-[#4a4e51]"
-          :title="ticketChanged ? '複製新邀請碼' : '複製邀請碼'"
-          @click="copyTicket"
-        >
-          <MIcon name="person_add" />
-          <span v-if="ticketChanged" class="absolute right-1 top-1 h-2.5 w-2.5 rounded-full bg-[#fbbc04]" />
-        </button>
-        <button
-          type="button"
-          class="flex h-12 w-[72px] items-center justify-center rounded-full bg-[#ea4335] text-white transition hover:bg-[#d93025]"
-          title="退出通話"
-          @click="leave"
-        >
-          <MIcon name="call_end" />
-        </button>
-      </div>
-
-      <div class="col-start-3 flex items-center justify-end gap-1">
-        <button
-          v-for="b in panelButtons"
-          :key="b.kind"
-          type="button"
-          class="relative flex h-12 w-12 items-center justify-center rounded-full transition"
-          :class="panel === b.kind ? 'bg-[#8ab4f8]/20 text-[#8ab4f8]' : 'text-white hover:bg-white/10'"
-          :title="b.title"
-          @click="togglePanel(b.kind)"
-        >
-          <MIcon :name="b.icon" />
-          <span
-            v-if="b.badge"
-            class="absolute right-1.5 top-1.5 flex h-[18px] min-w-[18px] items-center justify-center rounded-full bg-[#8ab4f8] px-1 text-[11px] font-medium text-[#202124]"
-          >
-            {{ b.badge > 99 ? "99+" : b.badge }}
-          </span>
-        </button>
-      </div>
-    </footer>
-
     <!-- Hidden audio sinks for every remote audio stream (tiles' <video> are always muted) -->
     <AudioSink
       v-for="a in remoteAudioSinks"
@@ -1235,23 +1278,6 @@ async function leave() {
       :stream="a.stream"
       :sink-id="rtc.prefs.value.speaker"
       :muted="mutedPeers.has(a.peerId)"
-    />
-
-    <DeviceMenu
-      v-if="deviceMenu"
-      :kind="deviceMenu"
-      :audio-inputs="rtc.audioInputs.value"
-      :audio-outputs="rtc.audioOutputs.value"
-      :video-inputs="rtc.videoInputs.value"
-      :selected="rtc.prefs.value"
-      :mic-on="rtc.isMicEnabled.value"
-      :mic-level="selfLevel"
-      :capture-mode="screenCaptureMode"
-      :native-support="nativeSupport"
-      :presenting="rtc.isPresenting.value"
-      @select="selectDevice"
-      @capture-mode="setCaptureMode"
-      @close="deviceMenu = null"
     />
 
     <NativeSourcePicker
@@ -1264,27 +1290,36 @@ async function leave() {
     <!-- Native capture unavailable: explain and let the user choose -->
     <div
       v-if="nativeFallback"
-      class="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
+      class="modal-backdrop"
       @click.self="nativeFallback = null"
     >
       <div
-        class="w-[min(440px,100%)] rounded-2xl bg-white p-6 text-sm text-[#3c4043] shadow-2xl"
+        class="w-[min(440px,100%)] rounded-2xl border border-line-strong bg-ink-900 p-6 text-sm shadow-2xl"
         role="alertdialog"
         aria-modal="true"
         aria-labelledby="native-fallback-title"
       >
-        <h2 id="native-fallback-title" class="text-lg text-[#202124]">無法使用原生擷取</h2>
-        <p class="mt-3 leading-relaxed">{{ nativeFallback }}</p>
-        <p class="mt-3 leading-relaxed text-[#5f6368]">
+        <div class="flex items-center gap-3">
+          <span class="flex h-9 w-9 items-center justify-center rounded-lg bg-amber/15 text-amber">
+            <MIcon name="alert" :size="18" />
+          </span>
+          <h2 id="native-fallback-title" class="text-lg font-semibold">無法使用原生擷取</h2>
+        </div>
+        <p class="mt-4 rounded-lg bg-ink-950 p-3 font-mono text-xs leading-relaxed text-fg-muted">{{ nativeFallback }}</p>
+        <p class="mt-3 leading-relaxed text-fg-muted">
           要改用「系統預設」方式分享這一次嗎？設定不會變更，下次仍會先嘗試原生擷取。
         </p>
         <div class="mt-5 flex justify-end gap-2 font-medium">
-          <button type="button" class="rounded-full px-4 py-2 text-[#1a73e8] hover:bg-[#1a73e8]/10" @click="nativeFallback = null">
+          <button
+            type="button"
+            class="btn-ghost rounded-lg px-4 py-2"
+            @click="nativeFallback = null"
+          >
             取消
           </button>
           <button
             type="button"
-            class="rounded-full bg-[#1a73e8] px-4 py-2 text-white hover:bg-[#1967d2]"
+            class="btn-primary rounded-lg px-4 py-2"
             @click="useSystemShareOnce"
           >
             改用系統預設分享
@@ -1293,70 +1328,25 @@ async function leave() {
       </div>
     </div>
 
-    <!-- Admit request popup (host) -->
-    <div
-      v-if="pendingPeers.length && panel !== 'people'"
-      class="absolute bottom-24 left-5 z-30 w-80 rounded-2xl bg-white p-4 text-[#202124] shadow-2xl"
-    >
-      <div class="flex items-center gap-3">
-        <span
-          class="flex h-10 w-10 shrink-0 items-center justify-center rounded-full text-white"
-          :style="{ background: avatarColor(pendingPeers[0].peer_id) }"
-        >
-          {{ initials(pendingPeers[0].display_name) }}
-        </span>
-        <div class="min-w-0 text-sm">
-          <div class="truncate font-medium">{{ pendingPeers[0].display_name }}</div>
-          <div class="text-[#5f6368]">
-            想加入這場會議<template v-if="pendingPeers.length > 1">（另有 {{ pendingPeers.length - 1 }} 人）</template>
-          </div>
-        </div>
-      </div>
-      <div class="mt-3 flex justify-end gap-2 text-sm font-medium">
-        <button
-          v-if="pendingPeers.length > 1"
-          type="button"
-          class="mr-auto rounded-full px-3 py-2 text-[#1a73e8] hover:bg-[#1a73e8]/10"
-          @click="panel = 'people'"
-        >
-          查看全部
-        </button>
-        <button
-          type="button"
-          class="rounded-full px-3 py-2 text-[#1a73e8] hover:bg-[#1a73e8]/10"
-          @click="roomApi.revokePeer(pendingPeers[0].peer_id)"
-        >
-          拒絕
-        </button>
-        <button
-          type="button"
-          class="rounded-full bg-[#1a73e8] px-4 py-2 text-white hover:bg-[#1967d2]"
-          @click="roomApi.admitPeer(pendingPeers[0].peer_id)"
-        >
-          允許
-        </button>
-      </div>
-    </div>
-
     <!-- Host failover notice -->
     <div
       v-if="hostChangeNotice"
-      class="absolute left-1/2 top-16 z-30 flex w-[min(640px,calc(100vw-2rem))] -translate-x-1/2 items-start gap-3 rounded-2xl bg-[#feefc3] p-4 text-sm text-[#3c4043] shadow-2xl"
+      class="absolute left-1/2 top-14 z-30 flex w-[min(640px,calc(100vw-2rem))] -translate-x-1/2 items-start gap-3 surface-pop rounded-2xl border-amber/30 p-4 text-sm"
     >
-      <MIcon name="info" class="mt-0.5 text-[#b06000]" :size="20" />
-      <p class="flex-1 leading-relaxed">{{ hostChangeNotice }}</p>
+      <MIcon name="info" class="mt-0.5 text-amber" :size="18" />
+      <p class="flex-1 leading-relaxed text-fg/90">{{ hostChangeNotice }}</p>
       <div class="flex shrink-0 flex-col gap-1.5 sm:flex-row">
         <button
           v-if="session.ticket"
           type="button"
-          class="rounded-full bg-[#1a73e8] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#1967d2]"
+          class="btn-primary rounded-lg px-3 py-1.5 text-xs"
           @click="copyTicket"
         >
           複製新邀請碼
         </button>
         <button
           type="button"
-          class="rounded-full px-3 py-1.5 text-xs font-medium text-[#1a73e8] hover:bg-[#1a73e8]/10"
+          class="btn-ghost rounded-lg px-3 py-1.5 text-xs font-medium"
           @click="hostChangeNotice = null"
         >
           知道了
@@ -1364,50 +1354,19 @@ async function leave() {
       </div>
     </div>
 
-    <!-- Echo hint while presenting computer audio with the mic on -->
-    <div
-      v-if="showEchoHint"
-      class="absolute bottom-24 right-4 z-30 flex w-[min(380px,calc(100vw-2rem))] flex-col gap-3 rounded-2xl bg-white p-4 text-sm text-[#3c4043] shadow-2xl"
-    >
-      <div class="flex items-start gap-3">
-        <MIcon name="volume" class="mt-0.5 text-[#1a73e8]" :size="20" />
-        <div class="flex-1 leading-relaxed">
-          <p class="font-medium text-[#202124]">你正在分享電腦音訊</p>
-          <p class="mt-1">
-            喇叭播出的聲音會被麥克風再收一次，其他人會聽到回音。請戴耳機，或在不說話時將麥克風靜音。
-          </p>
-        </div>
-      </div>
-      <div class="flex justify-end gap-2">
-        <button
-          type="button"
-          class="rounded-full px-4 py-2 font-medium text-[#1a73e8] hover:bg-[#1a73e8]/10"
-          @click="echoHintDismissed = true"
-        >
-          我有戴耳機
-        </button>
-        <button
-          type="button"
-          class="rounded-full bg-[#1a73e8] px-4 py-2 font-medium text-white hover:bg-[#1967d2]"
-          @click="muteMicForPresentation"
-        >
-          將麥克風靜音
-        </button>
-      </div>
-    </div>
-
-    <!-- Snackbar -->
+    <!-- Toast (top-center, under the status bar) -->
     <transition
-      enter-from-class="translate-y-4 opacity-0"
+      enter-from-class="-translate-y-3 opacity-0"
       enter-active-class="transition duration-200"
       leave-to-class="opacity-0"
       leave-active-class="transition duration-200"
     >
       <div
         v-if="toast"
-        class="absolute bottom-24 left-1/2 z-40 max-w-[calc(100vw-2rem)] -translate-x-1/2 rounded-lg px-4 py-3 text-sm shadow-2xl"
-        :class="toast.tone === 'error' ? 'bg-[#d93025] text-white' : 'bg-[#e8eaed] text-[#202124]'"
+        class="absolute left-1/2 top-14 z-40 flex max-w-[calc(100vw-2rem)] -translate-x-1/2 items-center gap-2 surface-pop rounded-xl px-4 py-2.5 text-sm"
+        :class="toast.tone === 'error' ? 'border-coral/40 text-coral' : 'text-fg'"
       >
+        <MIcon :name="toast.tone === 'error' ? 'alert' : 'check'" :size="16" :class="toast.tone === 'error' ? '' : 'text-signal'" />
         {{ toast.text }}
       </div>
     </transition>
@@ -1415,24 +1374,23 @@ async function leave() {
     <!-- Waiting for host approval -->
     <div
       v-if="isWaitingApproval"
-      class="absolute inset-0 z-50 flex flex-col items-center justify-center gap-6 bg-[#202124] px-6 text-center"
+      class="dot-grid absolute inset-0 z-50 flex flex-col items-center justify-center bg-ink-950 px-6 text-center"
     >
-      <span
-        class="flex h-24 w-24 items-center justify-center rounded-full text-4xl text-white"
-        :style="{ background: avatarColor(session.peer_id) }"
-      >
-        {{ initials(session.display_name) }}
-      </span>
-      <div>
-        <h2 class="text-2xl">正在要求加入…</h2>
-        <p class="mt-2 text-sm text-[#bdc1c6]">會議主辦人允許後，你就會加入「{{ session.room_name }}」</p>
+      <SpriteArt name="waiting" :size="220" />
+      <h2 class="mt-2 text-2xl font-semibold">正在等待主辦人允許</h2>
+      <p class="mt-2 text-sm text-fg-muted">
+        對方允許後，你就會加入「<span class="text-fg">{{ session.room_name }}</span>」
+      </p>
+      <div class="mt-6 h-0.5 w-48 overflow-hidden rounded-full bg-ink-700">
+        <div class="h-full w-1/3 animate-[p2p-scan_1.4s_ease-in-out_infinite] rounded-full bg-signal" />
       </div>
-      <div class="h-1 w-48 overflow-hidden rounded-full bg-[#3c4043]">
-        <div class="h-full w-1/3 animate-[meet-progress_1.2s_ease-in-out_infinite] rounded-full bg-[#8ab4f8]" />
+      <div class="mt-6 flex items-center gap-2 font-mono text-xs text-fg-faint">
+        <PeerAvatar :seed="session.peer_id" :name="session.display_name" class="h-5 w-5 rounded-md text-[10px]" />
+        {{ session.display_name }} · {{ session.peer_id.slice(0, 8) }}
       </div>
       <button
         type="button"
-        class="rounded-full border border-[#5f6368] px-5 py-2 text-sm font-medium text-[#8ab4f8] hover:bg-[#8ab4f8]/10"
+        class="mt-8 rounded-lg border border-line-strong px-5 py-2 text-sm font-medium text-fg-muted hover:border-coral/50 hover:text-coral"
         @click="leave"
       >
         取消
@@ -1440,14 +1398,3 @@ async function leave() {
     </div>
   </div>
 </template>
-
-<style>
-@keyframes meet-progress {
-  0% {
-    transform: translateX(-100%);
-  }
-  100% {
-    transform: translateX(300%);
-  }
-}
-</style>

@@ -61,8 +61,5 @@ impl NativeShare {
     pub async fn stats(&self) -> ShareStats {
         ShareStats::default()
     }
-    pub fn live_preview(&self, _after_seq: u32) -> Option<(u32, String)> {
-        None
-    }
     pub fn stop(&self) {}
 }

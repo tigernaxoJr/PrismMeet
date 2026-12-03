@@ -130,23 +130,6 @@ pub async fn native_share_stats(state: State<'_, AppState>) -> Result<ShareStats
     Ok(current(&state).await?.stats().await)
 }
 
-#[derive(Serialize)]
-pub struct LivePreviewFrame {
-    seq: u32,
-    data_url: String,
-}
-
-#[tauri::command]
-pub async fn native_share_live_preview(
-    state: State<'_, AppState>,
-    after_seq: u32,
-) -> Result<Option<LivePreviewFrame>, String> {
-    Ok(current(&state)
-        .await?
-        .live_preview(after_seq)
-        .map(|(seq, data_url)| LivePreviewFrame { seq, data_url }))
-}
-
 #[tauri::command]
 pub async fn native_share_stop(state: State<'_, AppState>) -> Result<(), String> {
     stop_inner(&state).await;

@@ -8,7 +8,7 @@ use libwebrtc::audio_source::AudioSourceOptions;
 use libwebrtc::audio_source::native::NativeAudioSource;
 use libwebrtc::audio_track::RtcAudioTrack;
 use libwebrtc::ice_candidate::IceCandidate;
-use libwebrtc::peer_connection::{OfferOptions, PeerConnection, PeerConnectionState};
+use libwebrtc::peer_connection::{BitrateSettings, OfferOptions, PeerConnection, PeerConnectionState};
 use libwebrtc::peer_connection_factory::native::PeerConnectionFactoryExt;
 use libwebrtc::peer_connection_factory::{IceServer, PeerConnectionFactory, RtcConfiguration};
 use libwebrtc::rtp_parameters::DegradationPreference;
@@ -262,18 +262,7 @@ impl NativeShare {
             .or_else(|| std::env::var("MEETP2P_NATIVE_CODEC").ok())
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
-            .or_else(|| {
-                let has_hw = VideoEncoderBackend::list_available().into_iter().any(|b| {
-                    matches!(
-                        b,
-                        VideoEncoderBackend::Hardware
-                            | VideoEncoderBackend::Nvenc
-                            | VideoEncoderBackend::Vaapi
-                            | VideoEncoderBackend::VideoToolbox
-                    )
-                });
-                Some(if has_hw { "H264" } else { "VP9" }.to_string())
-            });
+            .or_else(|| Some(default_preferred_codec()));
 
         Ok(Self {
             stream_id,
@@ -347,6 +336,20 @@ impl NativeShare {
         }
         if let Err(e) = sender.set_parameters(params) {
             tracing::warn!(error = %e.message, "native share: set_parameters failed");
+        }
+        // Start BWE at 2.5 Mbps (clamped to cap) so screen text is sharp from the first frames
+        // instead of ramping slowly from ~300 kbps while the screen is mostly static.
+        // Local loopback preview has zero network cost, so start & floor it near the cap.
+        let max = self.max_bitrate_bps.max(100_000);
+        let is_local_preview = peer_id == "__local_preview__";
+        let min = if is_local_preview { 6_000_000_u64.min(max) } else { 500_000_u64.min(max) };
+        let start = if is_local_preview { max } else { 2_500_000_u64.clamp(min, max) };
+        if let Err(e) = pc.set_bitrate(BitrateSettings {
+            min_bitrate_bps: Some(min),
+            start_bitrate_bps: Some(start),
+            max_bitrate_bps: Some(max),
+        }) {
+            tracing::warn!(error = %e.message, "native share: set_bitrate failed");
         }
         if let Some(audio) = &self.audio_track {
             pc.add_track(audio.clone().into(), &[&self.stream_id]).map_err(rtc)?;
@@ -424,6 +427,16 @@ impl NativeShare {
             }
             sender.set_parameters(params).map_err(|e| NativeShareError::Rtc(e.message))?;
         }
+        let effective_max = max_bitrate_bps.min(self.max_bitrate_bps).max(100_000);
+        let is_local_preview = peer_id == "__local_preview__";
+        let min = if is_local_preview { 6_000_000_u64.min(effective_max) } else { 300_000_u64.min(effective_max) };
+        if let Err(e) = pc.set_bitrate(BitrateSettings {
+            min_bitrate_bps: Some(min),
+            start_bitrate_bps: is_local_preview.then_some(effective_max),
+            max_bitrate_bps: Some(effective_max),
+        }) {
+            tracing::warn!(error = %e.message, "native share: set_bitrate update failed");
+        }
         Ok(())
     }
 
@@ -496,11 +509,6 @@ impl NativeShare {
         ShareStats { capture, peers: out }
     }
 
-    /// Returns the latest downscaled BMP preview data URI `(seq, data_url)` if newer than `after_seq`.
-    pub fn live_preview(&self, after_seq: u32) -> Option<(u32, String)> {
-        self.sink.preview_frame(after_seq)
-    }
-
     /// Stops capture, audio and every connection. Idempotent.
     pub fn stop(&self) {
         if self.stopped.swap(true, Ordering::SeqCst) {
@@ -563,6 +571,31 @@ fn apply_codec_preference(pc: &PeerConnection, video_track_id: &str, preferred: 
     }
 }
 
+fn default_preferred_codec() -> String {
+    let hw_has_h264 = VideoEncoderBackend::list_available()
+        .into_iter()
+        .filter(|b| {
+            matches!(
+                b,
+                VideoEncoderBackend::Hardware
+                    | VideoEncoderBackend::VideoToolbox
+                    | VideoEncoderBackend::Nvenc
+                    | VideoEncoderBackend::Vaapi
+            )
+        })
+        .any(|b| {
+            factory()
+                .video_encoder_codecs(b)
+                .iter()
+                .any(|c| matches!(c, libwebrtc::video_codec::VideoCodec::H264))
+        });
+    select_default_codec(hw_has_h264).to_string()
+}
+
+fn select_default_codec(hw_has_h264: bool) -> &'static str {
+    if hw_has_h264 { "H264" } else { "VP9" }
+}
+
 fn state_name(s: PeerConnectionState) -> &'static str {
     match s {
         PeerConnectionState::New => "new",
@@ -571,5 +604,16 @@ fn state_name(s: PeerConnectionState) -> &'static str {
         PeerConnectionState::Disconnected => "disconnected",
         PeerConnectionState::Failed => "failed",
         PeerConnectionState::Closed => "closed",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_codec_prefers_h264_when_hardware_available_and_falls_back_to_vp9() {
+        assert_eq!(select_default_codec(true), "H264");
+        assert_eq!(select_default_codec(false), "VP9");
     }
 }

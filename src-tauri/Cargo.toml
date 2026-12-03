@@ -4,6 +4,11 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+# The executable ships as PrismMeet(.exe); crate/lib names stay internal (meetp2p-*).
+[[bin]]
+name = "PrismMeet"
+path = "src/main.rs"
+
 [lib]
 name = "meetp2p_desktop_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]

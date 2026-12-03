@@ -14,18 +14,7 @@ use crate::{CaptureStats, EventSink, ShareEvent};
 /// Re-send the last frame this often while the screen is static. WGC/SCK only deliver frames on
 /// change; without this a viewer that joins (or loses a keyframe) during a still slide would wait
 /// for the next screen change to see anything.
-const REFRESH_EVERY: Duration = Duration::from_millis(1000);
-const PREVIEW_MAX_W: u32 = 320;
-const PREVIEW_MAX_H: u32 = 180;
-const PREVIEW_INTERVAL: Duration = Duration::from_millis(66);
-
-#[derive(Default)]
-struct PreviewState {
-    last_sample: Option<Instant>,
-    seq: u32,
-    bmp_scratch: Vec<u8>,
-    data_url: String,
-}
+const REFRESH_EVERY: Duration = Duration::from_millis(500);
 
 pub(crate) enum FirstResult {
     Frame,
@@ -54,7 +43,6 @@ pub(crate) struct FrameSink {
     next_due: Mutex<Option<Instant>>,
     last_frame: Mutex<Option<VideoFrame<I420Buffer>>>,
     first_tx: Mutex<Option<std_mpsc::SyncSender<FirstResult>>>,
-    preview: Mutex<PreviewState>,
     ended: AtomicBool,
     started_at: Instant,
 }
@@ -75,7 +63,6 @@ impl FrameSink {
             next_due: Mutex::new(None),
             last_frame: Mutex::new(None),
             first_tx: Mutex::new(Some(first_tx)),
-            preview: Mutex::new(PreviewState::default()),
             ended: AtomicBool::new(false),
             started_at: Instant::now(),
         })
@@ -139,7 +126,6 @@ impl FrameSink {
         self.source.capture_frame(&frame);
         *self.last_push.lock().unwrap() = Some(Instant::now());
         *self.last_frame.lock().unwrap() = Some(frame);
-        self.maybe_sample_preview(data, stride, width, height);
 
         if let Some(tx) = self.first_tx.lock().unwrap().take() {
             let _ = tx.try_send(FirstResult::Frame);
@@ -193,95 +179,6 @@ impl FrameSink {
             capture_fps: frames as f64 / secs,
         }
     }
-
-    fn maybe_sample_preview(&self, data: &[u8], stride: u32, width: u32, height: u32) {
-        let Ok(mut state) = self.preview.try_lock() else { return };
-        if state.last_sample.is_some_and(|t| t.elapsed() < PREVIEW_INTERVAL) {
-            return;
-        }
-        let mut scratch = std::mem::take(&mut state.bmp_scratch);
-        let ok = sample_bgra_to_bmp(data, stride, width, height, &mut scratch);
-        if ok {
-            state.data_url.clear();
-            state.data_url.push_str("data:image/bmp;base64,");
-            append_base64(&scratch, &mut state.data_url);
-            state.seq = state.seq.wrapping_add(1).max(1);
-            state.last_sample = Some(Instant::now());
-        }
-        state.bmp_scratch = scratch;
-    }
-
-    pub(crate) fn preview_frame(&self, after_seq: u32) -> Option<(u32, String)> {
-        let state = self.preview.lock().unwrap();
-        if state.seq == 0 || state.seq == after_seq || state.data_url.is_empty() {
-            return None;
-        }
-        Some((state.seq, state.data_url.clone()))
-    }
-}
-
-fn sample_bgra_to_bmp(data: &[u8], stride: u32, width: u32, height: u32, bmp: &mut Vec<u8>) -> bool {
-    if width == 0 || height == 0 || (stride as usize) < (width as usize * 4) {
-        return false;
-    }
-    let needed = (height as usize - 1) * stride as usize + width as usize * 4;
-    if data.len() < needed {
-        return false;
-    }
-    let scale = (PREVIEW_MAX_W as f64 / width as f64)
-        .min(PREVIEW_MAX_H as f64 / height as f64)
-        .min(1.0);
-    let tw = ((width as f64 * scale).round() as u32).max(1);
-    let th = ((height as f64 * scale).round() as u32).max(1);
-    let dst_stride = (tw as usize * 3 + 3) & !3;
-    let pixel_bytes = dst_stride * th as usize;
-    let file_size = 54 + pixel_bytes;
-
-    bmp.clear();
-    bmp.reserve(file_size);
-    bmp.extend_from_slice(b"BM");
-    bmp.extend_from_slice(&(file_size as u32).to_le_bytes());
-    bmp.extend_from_slice(&0u32.to_le_bytes());
-    bmp.extend_from_slice(&54u32.to_le_bytes());
-    bmp.extend_from_slice(&40u32.to_le_bytes());
-    bmp.extend_from_slice(&(tw as i32).to_le_bytes());
-    bmp.extend_from_slice(&(-(th as i32)).to_le_bytes());
-    bmp.extend_from_slice(&1u16.to_le_bytes());
-    bmp.extend_from_slice(&24u16.to_le_bytes());
-    bmp.extend_from_slice(&0u32.to_le_bytes());
-    bmp.extend_from_slice(&(pixel_bytes as u32).to_le_bytes());
-    bmp.extend_from_slice(&[0u8; 16]);
-    bmp.resize(file_size, 0);
-
-    let pixels = &mut bmp[54..];
-    for y in 0..th {
-        let sy = (y as u64 * height as u64 / th as u64) as usize;
-        let row = &data[sy * stride as usize..];
-        let dst_row = y as usize * dst_stride;
-        for x in 0..tw {
-            let sx = (x as u64 * width as u64 / tw as u64) as usize * 4;
-            let dst = dst_row + x as usize * 3;
-            pixels[dst] = row[sx];
-            pixels[dst + 1] = row[sx + 1];
-            pixels[dst + 2] = row[sx + 2];
-        }
-    }
-    true
-}
-
-fn append_base64(input: &[u8], out: &mut String) {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    out.reserve(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let b0 = chunk[0] as usize;
-        let b1 = chunk.get(1).copied().unwrap_or(0) as usize;
-        let b2 = chunk.get(2).copied().unwrap_or(0) as usize;
-        let n = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[(n >> 18) & 63] as char);
-        out.push(TABLE[(n >> 12) & 63] as char);
-        out.push(if chunk.len() > 1 { TABLE[(n >> 6) & 63] as char } else { '=' });
-        out.push(if chunk.len() > 2 { TABLE[n & 63] as char } else { '=' });
-    }
 }
 
 /// Background ticker that keeps static content flowing at a trickle (see [`REFRESH_EVERY`]).
@@ -313,27 +210,5 @@ impl Drop for Refresher {
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn sample_bgra_to_bmp_scales_and_writes_header() {
-        let mut src = vec![0u8; 4 * 2 * 4];
-        src[0..4].copy_from_slice(&[10, 20, 30, 0]);
-        let mut bmp = Vec::new();
-        assert!(sample_bgra_to_bmp(&src, 16, 4, 2, &mut bmp));
-        assert_eq!(&bmp[0..2], b"BM");
-        // 4px * 3 = 12 bytes/row (4-byte aligned), 2 rows => 54 + 24 = 78 bytes
-        assert_eq!(bmp.len(), 78);
-        assert_eq!(&bmp[54..57], &[10, 20, 30]);
-
-        let big = vec![0u8; 1920 * 1080 * 4];
-        assert!(sample_bgra_to_bmp(&big, 1920 * 4, 1920, 1080, &mut bmp));
-        // 320x180 24-bit BGR => 54 + 320 * 3 * 180 = 172,854 bytes
-        assert_eq!(bmp.len(), 54 + 320 * 3 * 180);
     }
 }

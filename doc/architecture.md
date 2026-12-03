@@ -1,4 +1,4 @@
-# MeetP2P — 免 Server 真 P2P 安全協作工具架構設計書
+# PrismMeet — 免 Server 真 P2P 安全協作工具架構設計書
 
 > Zero-Server P2P Private Collaboration Tool
 >

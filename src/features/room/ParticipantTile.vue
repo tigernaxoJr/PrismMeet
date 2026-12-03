@@ -2,7 +2,7 @@
 import { computed } from "vue";
 import MIcon from "@/shared/MIcon.vue";
 import VoiceBars from "@/features/room/VoiceBars.vue";
-import { avatarColor, initials } from "@/shared/avatar";
+import PeerAvatar from "@/shared/PeerAvatar.vue";
 
 const props = withDefaults(
   defineProps<{
@@ -22,30 +22,31 @@ const props = withDefaults(
     compact?: boolean;
     /** Hide the voice indicator (e.g. for a presentation tile). */
     hideVoice?: boolean;
+    /** Whether this remote participant's playback is locally muted. */
+    muted?: boolean;
+    /** Show a quick mute/unmute speaker button on the tile. */
+    canMute?: boolean;
   }>(),
   { video: null, videoVersion: 0, fit: "cover", level: 0 },
 );
 
-const color = computed(() => avatarColor(props.peerId));
+const emit = defineEmits<{ toggleMute: [] }>();
+
 const avatarSize = computed(() =>
-  props.compact ? "h-14 w-14 text-2xl" : "h-24 w-24 text-4xl lg:h-32 lg:w-32 lg:text-5xl",
+  props.compact ? "h-12 w-12 rounded-xl text-xl" : "h-20 w-20 rounded-2xl text-3xl lg:h-28 lg:w-28 lg:rounded-3xl lg:text-5xl",
 );
-/** Soft halo around the avatar that breathes with the voice level. */
-const halo = computed(() => {
-  if (!props.speaking) return "0 0 0 0 rgba(138,180,248,0)";
-  const spread = (props.compact ? 4 : 8) + props.level * (props.compact ? 10 : 22);
-  return `0 0 0 ${spread.toFixed(1)}px rgba(138,180,248,.28)`;
+/** Concentric outline around the avatar that grows with the voice level. */
+const ring = computed(() => {
+  if (!props.speaking) return `0 0 0 0 transparent`;
+  const spread = (props.compact ? 3 : 5) + props.level * (props.compact ? 8 : 16);
+  return `0 0 0 3px var(--color-ink-850), 0 0 0 ${(3 + spread).toFixed(1)}px color-mix(in srgb, var(--color-signal) 22%, transparent)`;
 });
 </script>
 
 <template>
   <div
-    class="group relative flex h-full w-full items-center justify-center overflow-hidden rounded-xl"
-    :style="
-      video
-        ? { background: '#000' }
-        : { background: `radial-gradient(circle at center, color-mix(in srgb, ${color} 28%, #3c4043) 0%, #3c4043 75%)` }
-    "
+    class="group relative flex h-full w-full items-center justify-center overflow-hidden rounded-xl border border-line"
+    :class="video ? 'bg-black' : 'dot-grid bg-ink-850'"
   >
     <video
       v-if="video"
@@ -57,48 +58,59 @@ const halo = computed(() => {
       :class="[fit === 'cover' ? 'object-cover' : 'object-contain', mirror ? '-scale-x-100' : '']"
       :srcObject="video"
     />
-    <div
+    <PeerAvatar
       v-else
-      class="flex select-none items-center justify-center rounded-full font-medium text-white transition-shadow duration-100 ease-out"
+      :seed="peerId"
+      :name="name"
+      class="transition-shadow duration-100 ease-out"
       :class="avatarSize"
-      :style="{ background: color, boxShadow: halo }"
-    >
-      {{ initials(name) }}
-    </div>
+      :style="{ boxShadow: ring }"
+    />
 
     <!-- speaking outline -->
     <div
-      class="pointer-events-none absolute inset-0 rounded-xl ring-inset transition-[box-shadow] duration-150"
-      :class="speaking ? 'ring-[3px] ring-[#8ab4f8]' : 'ring-0'"
+      class="pointer-events-none absolute inset-0 rounded-xl transition-[box-shadow] duration-150"
+      :class="speaking ? 'shadow-[inset_0_0_0_2px_var(--color-signal)]' : ''"
     />
 
     <!-- status (top-right) -->
-    <div class="absolute right-2 top-2 flex items-center gap-1.5">
-      <span
-        v-if="lowQuality"
-        class="flex h-6 items-center gap-1 rounded-full bg-black/55 px-2 text-[11px] text-amber-300"
-        title="頻寬不足，已自動降畫質保語音"
-      >
-        <MIcon name="signal_low" :size="12" />
-        省頻寬
-      </span>
-      <template v-if="!hideVoice">
-        <span
-          v-if="!micOn"
-          class="flex h-6 w-6 items-center justify-center rounded-full bg-black/55 text-white"
-          title="麥克風已關閉"
-        >
-          <MIcon name="mic_off" :size="15" />
-        </span>
-        <VoiceBars v-else :level="level" :active="speaking" :size="compact ? 'sm' : 'md'" />
-      </template>
-    </div>
-
-    <!-- name (bottom-left) -->
     <span
-      class="absolute bottom-2 left-3 max-w-[85%] truncate text-sm font-medium text-white [text-shadow:0_1px_2px_rgba(0,0,0,.6)]"
+      v-if="lowQuality"
+      class="absolute right-2 top-2 flex h-6 items-center gap-1 rounded-md bg-black/60 px-2 font-mono text-[10px] text-amber backdrop-blur"
+      title="頻寬不足，已自動降畫質保語音"
     >
-      {{ name }}<template v-if="isSelf">（你）</template>
+      <MIcon name="signal_low" :size="12" :stroke="2.25" />
+      LOW BW
     </span>
+
+    <!-- name tag (bottom-left) -->
+    <span
+      class="absolute bottom-2 left-2 flex items-center gap-2 rounded-lg bg-black/55 py-1 pl-2 pr-2.5 text-[13px] font-medium text-white backdrop-blur"
+      :class="canMute ? 'max-w-[calc(100%-3.25rem)]' : 'max-w-[calc(100%-1rem)]'"
+    >
+      <template v-if="!hideVoice">
+        <MIcon v-if="!micOn" name="mic_off" :size="14" :stroke="2" class="text-coral" />
+        <VoiceBars v-else :level="level" :active="speaking" size="sm" />
+      </template>
+      <span class="truncate">{{ name }}</span>
+      <span v-if="isSelf" class="shrink-0 font-mono text-[10px] text-white/50">YOU</span>
+    </span>
+
+    <!-- quick speaker mute (bottom-right) -->
+    <button
+      v-if="canMute"
+      type="button"
+      class="absolute bottom-2 right-2 flex h-7 w-7 items-center justify-center rounded-lg backdrop-blur transition"
+      :class="
+        muted
+          ? 'bg-coral/85 text-white hover:bg-coral'
+          : 'bg-black/55 text-white/80 hover:bg-black/80 hover:text-white'
+      "
+      :title="muted ? '解除靜音' : '將對方靜音'"
+      :aria-label="muted ? '解除靜音' : '將對方靜音'"
+      @click.stop="emit('toggleMute')"
+    >
+      <MIcon :name="muted ? 'volume_off' : 'volume'" :size="14" />
+    </button>
   </div>
 </template>

@@ -36,5 +36,5 @@ jobs:
         run: pnpm tauri build --bundles app --no-sign --config '{"bundle":{"active":true}}'
       - uses: actions/upload-artifact@v4
         with:
-          name: MeetP2P-macos-unsigned
+          name: PrismMeet-macos-unsigned
           path: target/release/bundle/macos/*.app

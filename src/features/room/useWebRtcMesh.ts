@@ -131,6 +131,12 @@ export function useWebRtcMesh() {
   let nativeAudio: NativeSystemAudio | null = null;
   /** Presenter side of a native share. */
   const nativeScreen = shallowRef<NativeScreenShare | null>(null);
+  /** Local loopback MediaStream for native share self-preview. */
+  const nativePreviewStream = shallowRef<MediaStream | null>(null);
+  let previewPc: RTCPeerConnection | null = null;
+  let previewReady = false;
+  let previewPending: RTCIceCandidateInit[] = [];
+  const NATIVE_PREVIEW_PEER_ID = "__local_preview__";
   /** Viewers the native share has sent (or is sending) an offer to. */
   const nativeOffered = new Set<string>();
   /** Local candidates held until that viewer's offer has gone out, so order is preserved. */
@@ -158,8 +164,8 @@ export function useWebRtcMesh() {
   const isCameraEnabled = computed(() => cameraStream.value !== null);
   /** Presenting through either path. */
   const isPresenting = computed(() => screenStream.value !== null || nativeScreen.value !== null);
-  /** Back-compat alias: the screen-share stream. */
-  const localStream = screenStream;
+  /** Screen-share stream for local preview (either WebView getDisplayMedia or native loopback). */
+  const localStream = computed(() => screenStream.value ?? nativePreviewStream.value);
 
   const audioInputs = computed(() => devices.value.filter((d) => d.kind === "audioinput"));
   const videoInputs = computed(() => devices.value.filter((d) => d.kind === "videoinput"));
@@ -502,6 +508,7 @@ export function useWebRtcMesh() {
 
   async function stopSource(kind: PublishKind) {
     if (kind === "screen" && nativeScreen.value) {
+      stopNativePreviewLoopback();
       nativeScreen.value = null;
       nativeOffered.clear();
       nativeOutbox.clear();
@@ -655,16 +662,81 @@ export function useWebRtcMesh() {
     for (const c of queued) await sendNative(peerId, { from: "sender", candidate: c as RTCIceCandidateInit });
   }
 
+  function stopNativePreviewLoopback() {
+    const pc = previewPc;
+    previewPc = null;
+    previewReady = false;
+    previewPending = [];
+    if (pc) pc.close();
+    if (nativePreviewStream.value) {
+      nativePreviewStream.value.getTracks().forEach((t) => t.stop());
+      nativePreviewStream.value = null;
+    }
+  }
+
+  async function startNativePreviewLoopback() {
+    stopNativePreviewLoopback();
+    const pc = new RTCPeerConnection({ iceServers: [] });
+    previewPc = pc;
+    const localOutbox: RTCIceCandidateInit[] = [];
+    let answerSent = false;
+
+    pc.ontrack = (e) => {
+      if (previewPc !== pc || e.track.kind !== "video") return;
+      nativePreviewStream.value = new MediaStream([e.track]);
+      localVersion.value++;
+    };
+    pc.onicecandidate = (e) => {
+      if (previewPc !== pc || !e.candidate) return;
+      const c = e.candidate.toJSON();
+      if (!answerSent) {
+        localOutbox.push(c);
+        return;
+      }
+      void nativeShareApi
+        .candidate(NATIVE_PREVIEW_PEER_ID, c.candidate ?? "", c.sdpMid ?? "0", c.sdpMLineIndex ?? 0)
+        .catch(() => {});
+    };
+
+    try {
+      const offerSdp = await nativeShareApi.offer(NATIVE_PREVIEW_PEER_ID);
+      if (previewPc !== pc || !nativeScreen.value) return;
+      await pc.setRemoteDescription({ type: "offer", sdp: offerSdp });
+      previewReady = true;
+      for (const c of previewPending.splice(0)) await pc.addIceCandidate(c).catch(() => {});
+      const answer = await pc.createAnswer();
+      await pc.setLocalDescription(answer);
+      if (previewPc !== pc || !nativeScreen.value) return;
+      await nativeShareApi.answer(NATIVE_PREVIEW_PEER_ID, pc.localDescription!.sdp);
+      answerSent = true;
+      for (const c of localOutbox.splice(0)) {
+        await nativeShareApi
+          .candidate(NATIVE_PREVIEW_PEER_ID, c.candidate ?? "", c.sdpMid ?? "0", c.sdpMLineIndex ?? 0)
+          .catch(() => {});
+      }
+      void nativeShareApi.setLimits(NATIVE_PREVIEW_PEER_ID, 12_000_000, 30).catch(() => {});
+    } catch (err) {
+      console.warn("native preview loopback failed", err);
+    }
+  }
+
   function onNativeEvent(ev: NativeShareEvent) {
     switch (ev.event) {
       case "ice_candidate": {
         const candidate = { candidate: ev.candidate, sdpMid: ev.sdp_mid, sdpMLineIndex: ev.sdp_mline_index };
+        if (ev.peer_id === NATIVE_PREVIEW_PEER_ID) {
+          if (!previewPc) return;
+          if (!previewReady) previewPending.push(candidate);
+          else void previewPc.addIceCandidate(candidate).catch(() => {});
+          return;
+        }
         const box = nativeOutbox.get(ev.peer_id);
         if (box) box.push(candidate);
         else void sendNative(ev.peer_id, { from: "sender", candidate });
         break;
       }
       case "peer_state":
+        if (ev.peer_id === NATIVE_PREVIEW_PEER_ID) break;
         if (ev.state === "failed" && nativeScreen.value && nativeOffered.has(ev.peer_id)) {
           const n = nativeRetries.get(ev.peer_id) ?? 0;
           if (n < 2) {
@@ -730,6 +802,7 @@ export function useWebRtcMesh() {
         ? "無法擷取電腦音訊，只會分享畫面"
         : "此平台的原生擷取尚不支援電腦音訊，只會分享畫面";
 
+    void startNativePreviewLoopback();
     await announce(targetPeerIds);
     const budget = computeBitratePlan(targetPeerIds.length, 0, 0);
     for (const pid of targetPeerIds) {
@@ -909,6 +982,7 @@ export function useWebRtcMesh() {
     }
     void nativeAudio?.stop();
     nativeAudio = null;
+    stopNativePreviewLoopback();
     if (nativeScreen.value) void nativeShareApi.stop().catch(() => {});
     nativeScreen.value = null;
     nativeOffered.clear();

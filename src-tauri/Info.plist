@@ -4,9 +4,9 @@
 <dict>
   <!-- Merged into the macOS bundle by Tauri. Without these the OS denies mic/camera outright. -->
   <key>NSMicrophoneUsageDescription</key>
-  <string>MeetP2P 需要使用麥克風，讓會議中的其他人聽到你的聲音。</string>
+  <string>PrismMeet 需要使用麥克風，讓會議中的其他人聽到你的聲音。</string>
   <key>NSCameraUsageDescription</key>
-  <string>MeetP2P 需要使用攝影機，讓會議中的其他人看到你。</string>
+  <string>PrismMeet 需要使用攝影機，讓會議中的其他人看到你。</string>
   <!-- Screen & System Audio Recording has no usage-description key: macOS shows its own
        prompt / System Settings entry, and the app must be relaunched after it is granted. -->
 </dict>

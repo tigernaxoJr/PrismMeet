@@ -1,4 +1,4 @@
-// End-to-end screen-share test: two MeetP2P instances on this machine (A presents, B views).
+// End-to-end screen-share test: two PrismMeet instances on this machine (A presents, B views).
 // Usage: node run.mjs <exe> <mode: system|native> [seconds]
 import { spawn, execFileSync } from "node:child_process";
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";

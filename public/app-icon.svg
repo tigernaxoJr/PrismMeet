@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <!-- PrismMeet mark: a prism cut into three facets, one per peer, meeting at the centre.
+       Single source for the launcher icons (`pnpm tauri icon public/app-icon.svg -o src-tauri/icons`),
+       the favicon and the in-app BrandMark. -->
+  <rect x="70" y="70" width="884" height="884" rx="200" fill="#111317" stroke="#2c313a" stroke-width="12"/>
+  <g transform="translate(512 512) scale(1.2) translate(-512 -482)">
+  <g stroke-width="56" stroke-linejoin="round">
+    <path d="M512 248 512 560 241 716Z" fill="#f0786c" stroke="#f0786c"/>
+    <path d="M512 248 783 716 512 560Z" fill="#c6f25e" stroke="#c6f25e"/>
+    <path d="M241 716 512 560 783 716Z" fill="#5b93ee" stroke="#5b93ee"/>
+  </g>
+  <path d="M512 560V200M512 560 200 740M512 560l312 180" stroke="#111317" stroke-width="26" stroke-linecap="round"/>
+  </g>
+</svg>

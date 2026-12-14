@@ -56,6 +56,7 @@ fn forward_events(app: AppHandle, mut rx: mpsc::UnboundedReceiver<RoomEvent>) {
                 }
                 continue;
             }
+            app.state::<AppState>().archive.on_room_event(&app, &ev);
             let _ = app.emit("meetp2p://room-event", ev);
         }
     });
@@ -130,6 +131,7 @@ pub async fn join_room(
 
 /// Closes any active P2P host/guest session so peers immediately observe departure/handover.
 pub async fn close_active_session(state: &AppState) {
+    state.archive.close();
     if let Some(share) = state.native_share.write().await.take() {
         let _ = tauri::async_runtime::spawn_blocking(move || share.stop()).await;
     }

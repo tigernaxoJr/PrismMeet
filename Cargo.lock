@@ -2950,6 +2950,7 @@ dependencies = [
 name = "meetp2p-desktop"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "meetp2p-capture",
  "meetp2p-gateway",
  "meetp2p-native-share",
@@ -2959,6 +2960,7 @@ dependencies = [
  "rfd",
  "serde",
  "serde_json",
+ "sha2",
  "tauri",
  "tauri-build",
  "tokio",

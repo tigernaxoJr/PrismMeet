@@ -2,6 +2,8 @@ pub mod guest;
 pub mod host;
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use meetp2p_protocol::{PeerSummary, ResourceDescriptor, WireMessage};
 use serde::{Deserialize, Serialize};
@@ -30,6 +32,59 @@ pub enum P2pError {
     PeerNotFound(String),
     #[error("file not found: {0}")]
     FileNotFound(String),
+}
+
+/// Paces a download from the receiving end: it reads no faster than the set rate, and not at
+/// all while paused. QUIC flow control then holds the sender back too, so neither end's link is
+/// filled and the call keeps its bandwidth. Rate and pause apply to a transfer in flight.
+#[derive(Debug, Default)]
+pub struct Pace {
+    /// 0: no limit.
+    bytes_per_sec: AtomicU64,
+    paused: AtomicBool,
+}
+
+impl Pace {
+    pub fn set_rate(&self, bytes_per_sec: Option<u64>) {
+        self.bytes_per_sec.store(bytes_per_sec.unwrap_or(0), Ordering::Relaxed);
+    }
+
+    pub fn set_paused(&self, paused: bool) {
+        self.paused.store(paused, Ordering::Relaxed);
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::Relaxed)
+    }
+
+    /// Waits until `transferred` bytes are due, and while paused. Each pause or new rate starts
+    /// the count again, so a transfer does not burst to catch up.
+    async fn wait(&self, clock: &mut PaceClock, transferred: u64) {
+        let mut restart = false;
+        while self.is_paused() {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            restart = true;
+        }
+        let rate = self.bytes_per_sec.load(Ordering::Relaxed);
+        if restart || rate != clock.rate {
+            *clock = PaceClock { since: Instant::now(), base: transferred, rate };
+            return;
+        }
+        if rate == 0 {
+            return;
+        }
+        let due = Duration::from_secs_f64((transferred - clock.base) as f64 / rate as f64);
+        let elapsed = clock.since.elapsed();
+        if due > elapsed {
+            tokio::time::sleep(due - elapsed).await;
+        }
+    }
+}
+
+struct PaceClock {
+    since: Instant,
+    base: u64,
+    rate: u64,
 }
 
 /// High-level room events emitted to the desktop UI layer.
@@ -169,6 +224,7 @@ pub(crate) async fn stream_local_file<W: AsyncWrite + Unpin>(
 pub(crate) async fn receive_to_file<R: AsyncRead + Unpin, F>(
     reader: &mut R,
     dest: &Path,
+    pace: Option<&Pace>,
     mut on_progress: F,
 ) -> Result<u64, P2pError>
 where
@@ -178,7 +234,11 @@ where
     let mut buf = vec![0u8; FILE_CHUNK_BYTES];
     let mut transferred = 0u64;
     let mut last_reported = 0u64;
+    let mut clock = PaceClock { since: Instant::now(), base: 0, rate: u64::MAX };
     loop {
+        if let Some(pace) = pace {
+            pace.wait(&mut clock, transferred).await;
+        }
         let n = reader.read(&mut buf).await?;
         if n == 0 {
             break;
@@ -200,6 +260,47 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn pace_holds_a_transfer_to_its_rate_and_pause() {
+        let dir = std::env::temp_dir().join(format!("meetp2p-pace-{}", std::process::id()));
+        let _ = tokio::fs::create_dir_all(&dir).await;
+        let src = dir.join("src.bin");
+        let data = vec![0x5Au8; 1_200_000];
+        tokio::fs::write(&src, &data).await.expect("write src");
+
+        async fn run(src: &Path, dst: &Path, pace: &Pace) -> (u64, Duration) {
+            let (mut writer, mut reader) = tokio::io::duplex(128 * 1024);
+            let src = src.to_path_buf();
+            let send = tokio::spawn(async move { stream_local_file(&src, &mut writer).await.expect("send") });
+            let start = Instant::now();
+            let got = receive_to_file(&mut reader, dst, Some(pace), |_| {}).await.expect("recv");
+            send.await.expect("join");
+            (got, start.elapsed())
+        }
+
+        // 4 MB/s: the first chunk is free, the rest (~1.14 MB) takes ~0.28 s.
+        let pace = Pace::default();
+        pace.set_rate(Some(4_000_000));
+        let (got, took) = run(&src, &dir.join("rated.bin"), &pace).await;
+        assert_eq!(got, data.len() as u64);
+        assert!(took >= Duration::from_millis(250) && took < Duration::from_secs(2), "{took:?}");
+
+        // Unlimited but paused for 400 ms: nothing moves until it resumes.
+        let pace = std::sync::Arc::new(Pace::default());
+        pace.set_paused(true);
+        let resume = std::sync::Arc::clone(&pace);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            resume.set_paused(false);
+        });
+        let (got, took) = run(&src, &dir.join("paused.bin"), &pace).await;
+        assert_eq!(got, data.len() as u64);
+        assert!(took >= Duration::from_millis(400), "{took:?}");
+        assert_eq!(tokio::fs::read(dir.join("paused.bin")).await.expect("read"), data);
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
     async fn streams_large_payload_in_chunks_with_progress() {
         let dir = std::env::temp_dir().join("meetp2p_stream_test");
         let _ = tokio::fs::create_dir_all(&dir).await;
@@ -219,7 +320,7 @@ mod tests {
         });
 
         let mut progress_ticks = 0usize;
-        let received = receive_to_file(&mut reader, &dst, |_| progress_ticks += 1)
+        let received = receive_to_file(&mut reader, &dst, None, |_| progress_ticks += 1)
             .await
             .expect("recv");
         let sent = send_task.await.expect("join");

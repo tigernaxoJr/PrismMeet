@@ -14,6 +14,8 @@ import { useAudioLevels } from "@/features/room/useAudioLevels";
 import { useWebRtcMesh } from "@/features/room/useWebRtcMesh";
 import { useMeetingRecorder, type RecordedParticipant } from "@/features/recorder/useMeetingRecorder";
 import { maxSeparateTracks, SEPARATE_TRACK_CHOICES } from "@/features/recorder/recordingPrefs";
+import ArchiveSettings from "@/features/archive/ArchiveSettings.vue";
+import { useMeetingArchive } from "@/features/archive/useMeetingArchive";
 import MIcon from "@/shared/MIcon.vue";
 import BrandMark from "@/shared/BrandMark.vue";
 import SwitchTrack from "@/shared/SwitchTrack.vue";
@@ -242,6 +244,16 @@ async function revealRecording() {
     showToast(errorText(err), "error");
   }
 }
+
+// ---------------------------------------------------------------- meeting archive (host only)
+
+const archive = useMeetingArchive({
+  isHost: () => isHost.value,
+  roomName: () => props.session.room_name,
+  congested: () => rtc.congested.value,
+  onError: (message) => showToast(message, "error"),
+});
+const archiveStatus = archive.status;
 
 /** Guests: a recording notice from the host. The host stamps `from_peer_id`, so it cannot be forged. */
 function onRecordingNotice(fromPeerId: string, on: boolean) {
@@ -1270,6 +1282,15 @@ async function leave() {
                 <option v-for="n in SEPARATE_TRACK_CHOICES" :key="n" :value="n">{{ n }} 人</option>
               </select>
             </label>
+
+            <ArchiveSettings
+              v-if="isHost"
+              :status="archiveStatus"
+              @pick="archive.pickRoot"
+              @reveal="archive.reveal"
+              @fetch="archive.fetch"
+              @cancel="archive.cancel"
+            />
           </div>
 
           <!-- People -->
@@ -1380,7 +1401,7 @@ async function leave() {
               <div v-if="messages.length === 0" class="flex h-full flex-col items-center justify-center text-center">
                 <SpriteArt name="chat-empty" :size="140" />
                 <p class="mt-2 max-w-60 text-xs leading-relaxed text-fg-faint">
-                  訊息與檔案只會傳給目前在會議中的參與者，並在所有人離開後消失。
+                  訊息與檔案直接傳給會議中的參與者，不經過任何伺服器。主辦人可以把它們存到自己的電腦。
                 </p>
               </div>
               <div v-for="(m, i) in messages" :key="i">

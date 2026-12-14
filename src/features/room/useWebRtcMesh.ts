@@ -85,8 +85,22 @@ export interface DevicePrefs {
 }
 
 interface PeerStatsSample {
+  /** What the peer reports of our packets (remote-inbound-rtp). */
   packetsLost: number;
   packetsReceived: number;
+  /** Our side of the peer's packets (inbound-rtp). */
+  inLost: number;
+  inReceived: number;
+}
+
+/** Loss or delay this bad on a link means the network, not the meeting's size, is the limit. */
+const CONGESTED_LOSS = 0.08;
+const CONGESTED_RTT_MS = 300;
+
+function lossBetween(lost: number, received: number, prevLost = 0, prevReceived = 0) {
+  const deltaLost = Math.max(0, lost - prevLost);
+  const total = deltaLost + Math.max(0, received - prevReceived);
+  return total > 0 ? deltaLost / total : 0;
 }
 
 function loadPrefs(): DevicePrefs {
@@ -119,6 +133,9 @@ export function useWebRtcMesh() {
   const peers = new Map<string, RTCPeerConnection>();
   const prevStats = new Map<string, PeerStatsSample>();
   const announcedTo = new Set<string>();
+  /** Links losing packets or slowed down, either way; unlike `peerQuality`, size plays no part. */
+  const congestedPeers = ref<Record<string, boolean>>({});
+  const congested = computed(() => Object.values(congestedPeers.value).some(Boolean));
 
   // Local published streams. Identity is kept stable across device switches so the msid
   // the peers already know keeps matching.
@@ -350,13 +367,13 @@ export function useWebRtcMesh() {
     if (count === 0) return;
 
     for (const [peerId, pc] of peers.entries()) {
-      if (pc.connectionState === "closed" || pc.getSenders().every((s) => !s.track)) {
-        continue;
-      }
+      if (pc.connectionState === "closed") continue;
       try {
         const stats = await pc.getStats();
         let totalLost = 0;
         let totalRecv = 0;
+        let inLost = 0;
+        let inReceived = 0;
         let maxRttMs = 0;
 
         stats.forEach((report) => {
@@ -366,21 +383,25 @@ export function useWebRtcMesh() {
             if (typeof report.roundTripTime === "number") {
               maxRttMs = Math.max(maxRttMs, report.roundTripTime * 1000);
             }
+          } else if (report.type === "inbound-rtp") {
+            if (typeof report.packetsLost === "number") inLost += Math.max(0, report.packetsLost);
+            if (typeof report.packetsReceived === "number") inReceived += report.packetsReceived;
           }
         });
 
         const prev = prevStats.get(peerId);
-        let lossRate = 0;
-        if (prev) {
-          const deltaLost = Math.max(0, totalLost - prev.packetsLost);
-          const deltaRecv = Math.max(0, totalRecv - prev.packetsReceived);
-          const denom = deltaLost + deltaRecv;
-          if (denom > 0) lossRate = deltaLost / denom;
-        }
-        prevStats.set(peerId, { packetsLost: totalLost, packetsReceived: totalRecv });
+        const lossRate = prev ? lossBetween(totalLost, totalRecv, prev.packetsLost, prev.packetsReceived) : 0;
+        const inLossRate = prev ? lossBetween(inLost, inReceived, prev.inLost, prev.inReceived) : 0;
+        prevStats.set(peerId, { packetsLost: totalLost, packetsReceived: totalRecv, inLost, inReceived });
 
-        const plan = computeBitratePlan(count, lossRate, maxRttMs);
-        await applyBitratePlan(peerId, pc, plan);
+        const isCongested = lossRate >= CONGESTED_LOSS || inLossRate >= CONGESTED_LOSS || maxRttMs >= CONGESTED_RTT_MS;
+        if ((congestedPeers.value[peerId] ?? false) !== isCongested) {
+          congestedPeers.value = { ...congestedPeers.value, [peerId]: isCongested };
+        }
+
+        if (pc.getSenders().some((s) => s.track)) {
+          await applyBitratePlan(peerId, pc, computeBitratePlan(count, lossRate, maxRttMs));
+        }
       } catch {
         // Ignore stats error on closing connection.
       }
@@ -954,6 +975,11 @@ export function useWebRtcMesh() {
     peers.get(peerId)?.close();
     peers.delete(peerId);
     prevStats.delete(peerId);
+    if (peerId in congestedPeers.value) {
+      const rest = { ...congestedPeers.value };
+      delete rest[peerId];
+      congestedPeers.value = rest;
+    }
     announcedTo.delete(peerId);
     remoteRaw.delete(peerId);
     bumpRemote();
@@ -975,6 +1001,7 @@ export function useWebRtcMesh() {
     for (const pc of peers.values()) pc.close();
     peers.clear();
     prevStats.clear();
+    congestedPeers.value = {};
     announcedTo.clear();
     for (const holder of [micStream, cameraStream, screenStream]) {
       holder.value?.getTracks().forEach((t) => t.stop());
@@ -1013,6 +1040,7 @@ export function useWebRtcMesh() {
     // remote
     remoteMedia,
     peerQuality,
+    congested,
     // devices
     prefs,
     audioInputs,

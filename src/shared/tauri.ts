@@ -142,6 +142,69 @@ export const recorderApi = {
   reveal: () => invoke<void>("recorder_reveal"),
 };
 
+/** Where a shared file is in the host's archive. */
+export type ArchiveFileState =
+  | "queued"
+  | "copying"
+  | "saved"
+  | "too_large"
+  | "cancelled"
+  | "saving_off"
+  | "meeting_ended"
+  | "failed";
+
+export interface ArchiveFile {
+  fileId: string;
+  name: string;
+  sizeBytes: number;
+  from: string;
+  state: ArchiveFileState;
+  error: string | null;
+  transferred: number;
+}
+
+export interface ArchiveStatus {
+  /** The archive folder; every meeting gets a folder inside it. */
+  root: string;
+  /** This meeting's folder, once something was saved. */
+  dir: string | null;
+  /** What this meeting's folder is (or will be) called. */
+  folderName: string;
+  chat: boolean;
+  files: boolean;
+  /** File copies wait while the call is struggling. */
+  paused: boolean;
+  messages: number;
+  shared: ArchiveFile[];
+  /** The last thing that could not be written. */
+  problem: string | null;
+}
+
+export interface ArchiveOptions {
+  /** `null`: the default folder (Documents/PrismMeet). */
+  root: string | null;
+  roomName: string;
+  chat: boolean;
+  files: boolean;
+  /** Cap on file copies; `null`: none. */
+  rateMbps: number | null;
+  /** Larger files wait for the host to ask; `null`: no cap. */
+  maxMb: number | null;
+}
+
+/** Host only: where this meeting's chat, shared files and recordings are saved. */
+export const archiveApi = {
+  configure: (options: ArchiveOptions) => invoke<ArchiveStatus>("archive_configure", { options }),
+  /** Copies a skipped, cancelled or failed file now, past the size cap. */
+  fetch: (fileId: string) => invoke<void>("archive_fetch", { fileId }),
+  cancel: (fileId: string) => invoke<void>("archive_cancel", { fileId }),
+  setPaused: (paused: boolean) => invoke<void>("archive_set_paused", { paused }),
+  pickRoot: (current: string | null) => invoke<string | null>("archive_pick_root", { current }),
+  reveal: () => invoke<void>("archive_reveal"),
+  onStatus: (handler: (status: ArchiveStatus) => void): Promise<UnlistenFn> =>
+    listen<ArchiveStatus>("meetp2p://archive", (e) => handler(e.payload)),
+};
+
 export type RegisterResourceInput =
   | {
       kind: "private_ai";

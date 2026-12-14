@@ -14,7 +14,7 @@
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
@@ -22,6 +22,9 @@ use meetp2p_recorder::{FRAME_MS, FRAME_SAMPLES, Frame, SAMPLE_RATE, TrackConfig,
 use serde::{Deserialize, Serialize};
 use tauri::ipc::{InvokeBody, Request};
 use tauri::{AppHandle, Manager, State};
+
+use super::archive::{reveal, safe_name};
+use crate::AppState;
 
 const FRAMES_PER_CHUNK: usize = 5;
 const CHUNK_MS: u64 = FRAMES_PER_CHUNK as u64 * FRAME_MS as u64;
@@ -162,9 +165,8 @@ pub fn recorder_start(
         let summary = stale.finish();
         tracing::warn!(dir = summary.dir, "finished a recording that was never stopped");
     }
-    let root = recordings_root(&app)?;
-    let name = safe_name(&format!("{} {}", options.stamp, options.room_name), 80, "recording");
-    let dir = create_unique_dir(&root, &name).map_err(|e| format!("無法建立錄音資料夾：{e}"))?;
+    let archive = &app.state::<AppState>().archive;
+    let dir = archive.recording_dir(&app, &options.room_name, &options.stamp)?;
     let shown = dir.to_string_lossy().into_owned();
     *session = Some(Session {
         dir,
@@ -242,7 +244,10 @@ fn write_batch(tracks: &[Arc<Mutex<Track>>], body: &[u8], limit: u64) -> Result<
 }
 
 #[tauri::command]
-pub async fn recorder_stop(state: State<'_, Recorder>) -> Result<Option<RecordingSummary>, String> {
+pub async fn recorder_stop(
+    app: AppHandle,
+    state: State<'_, Recorder>,
+) -> Result<Option<RecordingSummary>, String> {
     let Some(session) = lock(&state.session)?.take() else {
         return Ok(None);
     };
@@ -250,6 +255,7 @@ pub async fn recorder_stop(state: State<'_, Recorder>) -> Result<Option<Recordin
     let summary = tauri::async_runtime::spawn_blocking(move || session.finish())
         .await
         .map_err(|e| e.to_string())?;
+    app.state::<AppState>().archive.recording_stopped(&dir);
     *lock(&state.last_dir)? = Some(dir);
     Ok(Some(summary))
 }
@@ -269,7 +275,9 @@ pub fn recorder_reveal(state: State<'_, Recorder>) -> Result<(), String> {
 pub fn finish_on_close(app: &AppHandle) {
     let session = app.state::<Recorder>().session.lock().ok().and_then(|mut s| s.take());
     if let Some(session) = session {
+        let dir = session.dir.clone();
         let summary = session.finish();
+        app.state::<AppState>().archive.recording_stopped(&dir);
         tracing::info!(dir = summary.dir, errors = ?summary.errors, "recording finished on close");
     }
 }
@@ -477,68 +485,15 @@ impl Wav {
     }
 }
 
-/// `PRISMMEET_RECORDINGS_DIR` when set (benchmarks), else Music/PrismMeet.
-fn recordings_root(app: &AppHandle) -> Result<PathBuf, String> {
-    if let Some(dir) = std::env::var_os("PRISMMEET_RECORDINGS_DIR") {
-        return Ok(dir.into());
-    }
-    let paths = app.path();
-    let base = paths
-        .audio_dir()
-        .or_else(|_| paths.document_dir())
-        .or_else(|_| paths.app_data_dir())
-        .map_err(|e| format!("找不到可存放錄音的資料夾：{e}"))?;
-    Ok(base.join("PrismMeet"))
-}
 
-fn create_unique_dir(root: &Path, name: &str) -> io::Result<PathBuf> {
-    fs::create_dir_all(root)?;
-    for n in 1..1000 {
-        let dir = if n == 1 { root.join(name) } else { root.join(format!("{name} ({n})")) };
-        match fs::create_dir(&dir) {
-            Ok(()) => return Ok(dir),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    Err(io::Error::new(io::ErrorKind::AlreadyExists, "too many recordings with this name"))
-}
 
-/// One path component that is valid on Windows, macOS and Linux.
-fn safe_name(raw: &str, max_chars: usize, fallback: &str) -> String {
-    let cleaned: String = raw
-        .chars()
-        .map(|c| if c.is_control() || r#"<>:"/\|?*"#.contains(c) { '_' } else { c })
-        .take(max_chars)
-        .collect();
-    let trimmed = cleaned.trim().trim_end_matches(['.', ' ']);
-    if trimmed.is_empty() { fallback.to_owned() } else { trimmed.to_owned() }
-}
 
-fn reveal(dir: &Path) -> io::Result<()> {
-    #[cfg(target_os = "windows")]
-    let program = "explorer";
-    #[cfg(target_os = "macos")]
-    let program = "open";
-    #[cfg(target_os = "linux")]
-    let program = "xdg-open";
-    let mut child = std::process::Command::new(program).arg(dir).spawn()?;
-    // Reap it; explorer.exe exits with 1 even when it worked, so the status means nothing.
-    std::thread::spawn(move || child.wait());
-    Ok(())
-}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::features::archive::create_unique_dir;
 
-    #[test]
-    fn safe_names() {
-        assert_eq!(safe_name("2026-12-14 15.30.05 Q4: plan/review?", 80, "x"), "2026-12-14 15.30.05 Q4_ plan_review_");
-        assert_eq!(safe_name("  ..  ", 40, "participant"), "participant");
-        assert_eq!(safe_name("Alice.", 40, "x"), "Alice");
-        assert_eq!(safe_name("王小明", 2, "x"), "王小");
-    }
 
     fn session(format: Format) -> (Session, PathBuf) {
         let root = std::env::temp_dir().join(format!("prismmeet-recorder-test-{}", std::process::id()));

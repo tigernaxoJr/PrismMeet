@@ -28,6 +28,7 @@ pub struct AppState {
     pub capture: RwLock<Option<CaptureSession>>,
     pub system_audio: std::sync::Mutex<Option<SystemAudioCapture>>,
     pub native_share: RwLock<Option<Arc<NativeShare>>>,
+    pub archive: features::archive::Archive,
     pub closing: AtomicBool,
 }
 
@@ -40,6 +41,7 @@ impl Default for AppState {
             capture: RwLock::new(None),
             system_audio: std::sync::Mutex::new(None),
             native_share: RwLock::new(None),
+            archive: Default::default(),
             closing: AtomicBool::new(false),
         }
     }
@@ -69,6 +71,12 @@ pub fn run() {
             features::recorder::recorder_stop,
             #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
             features::recorder::recorder_reveal,
+            features::archive::archive_configure,
+            features::archive::archive_pick_root,
+            features::archive::archive_reveal,
+            features::archive::archive_fetch,
+            features::archive::archive_cancel,
+            features::archive::archive_set_paused,
             features::room::create_room,
             features::room::join_room,
             features::room::leave_room,

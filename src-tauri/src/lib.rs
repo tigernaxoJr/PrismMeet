@@ -1,10 +1,14 @@
 mod features;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use meetp2p_capture::{CaptureSession, SystemAudioCapture};
 use meetp2p_gateway::{GatewayPolicy, ResourceGateway};
+use meetp2p_native_share::NativeShare;
 use meetp2p_p2p::{RoomGuest, RoomHost};
+use tauri::Manager;
 use tokio::sync::RwLock;
 
 pub enum ActiveSession {
@@ -23,6 +27,8 @@ pub struct AppState {
     pub gateway: Arc<ResourceGateway>,
     pub capture: RwLock<Option<CaptureSession>>,
     pub system_audio: std::sync::Mutex<Option<SystemAudioCapture>>,
+    pub native_share: RwLock<Option<Arc<NativeShare>>>,
+    pub closing: AtomicBool,
 }
 
 impl Default for AppState {
@@ -33,6 +39,8 @@ impl Default for AppState {
             gateway: Arc::new(ResourceGateway::new(policy)),
             capture: RwLock::new(None),
             system_audio: std::sync::Mutex::new(None),
+            native_share: RwLock::new(None),
+            closing: AtomicBool::new(false),
         }
     }
 }
@@ -53,6 +61,7 @@ pub fn run() {
             features::room::join_room,
             features::room::leave_room,
             features::room::admit_peer,
+            features::room::set_auto_admit,
             features::room::revoke_peer,
             features::room::send_chat,
             features::room::pick_and_share_file,
@@ -69,7 +78,37 @@ pub fn run() {
             features::capture::system_audio_status,
             features::capture::start_system_audio,
             features::capture::stop_system_audio,
+            features::native_share::native_share_support,
+            features::native_share::native_share_sources,
+            features::native_share::native_share_preview,
+            features::native_share::native_share_start,
+            features::native_share::native_share_offer,
+            features::native_share::native_share_answer,
+            features::native_share::native_share_candidate,
+            features::native_share::native_share_set_limits,
+            features::native_share::native_share_remove_peer,
+            features::native_share::native_share_stats,
+            features::native_share::native_share_stop,
         ])
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                let state = window.state::<AppState>();
+                if state.closing.swap(true, Ordering::SeqCst) {
+                    return;
+                }
+                api.prevent_close();
+                let win = window.clone();
+                tauri::async_runtime::spawn(async move {
+                    let state = win.state::<AppState>();
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(2),
+                        features::room::close_active_session(&state),
+                    )
+                    .await;
+                    let _ = win.close();
+                });
+            }
+        })
         .run(tauri::generate_context!())
-        .expect("error while running MeetP2P");
+        .expect("error while running PrismMeet");
 }

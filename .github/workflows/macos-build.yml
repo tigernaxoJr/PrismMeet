@@ -1,0 +1,40 @@
+# Build-only check for macOS. It proves the native-share code (libwebrtc + ScreenCaptureKit
+# capturer) compiles and links, and that the .app bundles. It does NOT prove capture works:
+# CI runners have no interactive session / Screen Recording permission.
+name: macOS build check
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "crates/**"
+      - "src-tauri/**"
+      - "src/**"
+      - "Cargo.*"
+      - ".github/workflows/macos-build.yml"
+
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: pnpm install --frozen-lockfile
+      - name: Type-check and build frontend
+        run: pnpm build
+      - name: Unit tests (no screen capture)
+        run: cargo test -p meetp2p-native-share --test loopback -- --skip loopback_delivers_frames
+      - name: Build app bundle (unsigned)
+        run: pnpm tauri build --bundles app --no-sign --config '{"bundle":{"active":true}}'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PrismMeet-macos-unsigned
+          path: target/release/bundle/macos/*.app

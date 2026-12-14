@@ -1,1 +1,128 @@
 @import "tailwindcss";
+
+/*
+ * PrismMeet design tokens. Dark-first "ink + signal" identity:
+ * near-black ink surfaces, warm off-white text, a lime signal accent, coral for danger.
+ */
+@theme {
+  --font-sans: "Inter", "Noto Sans TC", "Microsoft JhengHei UI", "PingFang TC", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", "Cascadia Mono", "SF Mono", ui-monospace, Consolas, monospace;
+
+  --color-ink-950: #0a0b0d;
+  --color-ink-900: #111317;
+  --color-ink-850: #16191e;
+  --color-ink-800: #1c2026;
+  --color-ink-700: #262b33;
+  --color-ink-600: #343a45;
+  --color-ink-500: #4a515e;
+
+  --color-fg: #eceae4;
+  --color-fg-muted: #a09f9a;
+  --color-fg-faint: #6c6d70;
+
+  --color-line: rgb(255 255 255 / 0.07);
+  --color-line-strong: rgb(255 255 255 / 0.13);
+
+  --color-signal: #c6f25e;
+  --color-signal-hover: #d5f784;
+  --color-signal-ink: #10140a;
+
+  --color-coral: #ff6a55;
+  --color-coral-hover: #ff8574;
+  --color-amber: #f3b24a;
+}
+
+@layer base {
+  html,
+  body {
+    background: var(--color-ink-950);
+    color: var(--color-fg);
+    font-family: var(--font-sans);
+    color-scheme: dark;
+  }
+
+  ::selection {
+    background: color-mix(in srgb, var(--color-signal) 35%, transparent);
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--color-signal);
+    outline-offset: 2px;
+  }
+
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: var(--color-ink-600) transparent;
+  }
+}
+
+@utility dot-grid {
+  background-image: radial-gradient(rgb(255 255 255 / 0.06) 1px, transparent 1px);
+  background-size: 22px 22px;
+}
+
+/* ---- shared component utilities (sizing/radius stay at the call site) ---- */
+
+/* Lime call-to-action. */
+@utility btn-primary {
+  @apply inline-flex items-center justify-center gap-2 bg-signal font-semibold text-signal-ink transition-colors hover:bg-signal-hover disabled:cursor-not-allowed disabled:opacity-50;
+}
+
+/* Quiet text button / icon button. */
+@utility btn-ghost {
+  @apply inline-flex items-center justify-center gap-2 text-fg-muted transition-colors hover:bg-white/5 hover:text-fg;
+}
+
+/* Media toggle (mic / camera) states. */
+@utility tone-on {
+  @apply bg-ink-700 text-fg hover:bg-ink-600;
+}
+@utility tone-off {
+  @apply bg-coral/15 text-coral hover:bg-coral/25;
+}
+
+/* Small mono caption above a field or list section. */
+@utility caption {
+  @apply font-mono text-[11px] uppercase tracking-wider text-fg-faint;
+}
+
+/* Text input, or a wrapper that contains one. */
+@utility field {
+  @apply border border-line-strong bg-ink-950 placeholder:text-fg-faint focus:border-signal/70 focus:outline-none focus-within:border-signal/70;
+}
+
+/* Floating card: popovers, notices, toasts. */
+@utility surface-pop {
+  @apply border border-line-strong bg-ink-800 shadow-2xl shadow-black/50;
+}
+
+@utility modal-backdrop {
+  @apply fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm;
+}
+
+/* Unread / pending counter. */
+@utility count-badge {
+  @apply flex h-4 min-w-4 items-center justify-center rounded-[5px] bg-signal px-1 font-mono text-[10px] font-semibold text-signal-ink;
+}
+
+/* Segmented control: container + items; the selected item carries aria-selected="true". */
+@utility seg {
+  @apply grid auto-cols-fr grid-flow-col rounded-xl bg-ink-950 p-1;
+}
+@utility seg-item {
+  @apply flex items-center justify-center gap-1.5 rounded-lg text-fg-muted transition hover:text-fg aria-selected:bg-ink-700 aria-selected:text-fg;
+}
+
+/* Radio indicator; checked when an ancestor .group has aria-checked="true". */
+@utility radio-dot {
+  @apply flex h-4 w-4 shrink-0 items-center justify-center rounded-full border border-ink-500 after:h-2 after:w-2 after:rounded-full after:bg-signal after:opacity-0 group-aria-checked:border-signal group-aria-checked:after:opacity-100;
+}
+
+@keyframes p2p-scan {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(300%);
+  }
+}

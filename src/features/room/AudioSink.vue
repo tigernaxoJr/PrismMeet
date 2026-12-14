@@ -2,7 +2,7 @@
 import { onMounted, ref, watch } from "vue";
 
 /** Hidden audio element that plays a remote stream on the selected output device. */
-const props = defineProps<{ stream: MediaStream; sinkId: string }>();
+const props = defineProps<{ stream: MediaStream; sinkId: string; muted?: boolean }>();
 
 const el = ref<HTMLAudioElement | null>(null);
 
@@ -21,5 +21,5 @@ watch(() => props.sinkId, applySink);
 </script>
 
 <template>
-  <audio ref="el" autoplay class="hidden" :srcObject="stream" />
+  <audio ref="el" autoplay :muted="!!muted" class="hidden" :srcObject="stream" />
 </template>

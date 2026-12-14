@@ -1,0 +1,8 @@
+# LiveKit's prebuilt libwebrtc (used by crates/meetp2p-native-share) is compiled with the static
+# MSVC runtime (/MT). Everything linked with it must use the same runtime, so the whole Windows
+# build uses +crt-static (this also drops the VC++ redistributable requirement).
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.aarch64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

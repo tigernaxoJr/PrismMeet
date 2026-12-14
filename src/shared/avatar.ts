@@ -1,13 +1,14 @@
+// Tuned for dark ink surfaces; deliberately avoids the lime signal accent.
 const AVATAR_COLORS = [
-  "#1a73e8",
-  "#e8710a",
-  "#188038",
-  "#d93025",
-  "#9334e6",
-  "#007b83",
-  "#b06000",
-  "#5f6368",
-  "#d01884",
+  "#7b6cf0",
+  "#f0786c",
+  "#3fae9f",
+  "#d99a2b",
+  "#5b93ee",
+  "#cf62a8",
+  "#8a9a5b",
+  "#c27c52",
+  "#6f7f99",
 ];
 
 export function avatarColor(seed: string): string {

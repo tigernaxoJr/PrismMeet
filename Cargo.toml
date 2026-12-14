@@ -5,6 +5,7 @@ members = [
     "crates/meetp2p-p2p",
     "crates/meetp2p-gateway",
     "crates/meetp2p-capture",
+    "crates/meetp2p-native-share",
     "src-tauri",
 ]
 
@@ -18,6 +19,7 @@ meetp2p-protocol = { path = "crates/meetp2p-protocol" }
 meetp2p-p2p = { path = "crates/meetp2p-p2p" }
 meetp2p-gateway = { path = "crates/meetp2p-gateway" }
 meetp2p-capture = { path = "crates/meetp2p-capture" }
+meetp2p-native-share = { path = "crates/meetp2p-native-share" }
 
 base64 = "0.22"
 iroh = "1"
@@ -33,3 +35,13 @@ tokio = { version = "1", features = ["full"] }
 tokio-util = "0.7"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[patch.crates-io]
+webrtc-sys = { path = "third_party/webrtc-sys" }
+
+[profile.release]
+panic = "abort"
+codegen-units = 1
+lto = "thin"
+opt-level = "s"
+strip = true

@@ -15,6 +15,7 @@ pub struct RoomSessionInfo {
     pub display_name: String,
     pub role: PeerRole,
     pub ticket: Option<String>,
+    pub auto_admit: bool,
 }
 
 fn forward_events(app: AppHandle, mut rx: mpsc::UnboundedReceiver<RoomEvent>) {
@@ -66,11 +67,17 @@ pub async fn create_room(
     state: State<'_, AppState>,
     room_name: String,
     display_name: String,
+    auto_admit: Option<bool>,
 ) -> Result<RoomSessionInfo, String> {
     let (host, events_rx) =
         RoomHost::start(room_name.clone(), display_name.clone(), Arc::clone(&state.gateway))
             .await
             .map_err(|e| e.to_string())?;
+
+    let auto = auto_admit.unwrap_or(false);
+    if auto {
+        host.set_auto_admit(true).await;
+    }
 
     let ticket = host.encoded_ticket().map_err(|e| e.to_string())?;
     let peer_id = host.peer_id().to_string();
@@ -88,6 +95,7 @@ pub async fn create_room(
         display_name,
         role: PeerRole::Host,
         ticket: Some(ticket),
+        auto_admit: auto,
     })
 }
 
@@ -116,11 +124,15 @@ pub async fn join_room(
         display_name,
         role: PeerRole::Guest,
         ticket: None,
+        auto_admit: false,
     })
 }
 
-#[tauri::command]
-pub async fn leave_room(state: State<'_, AppState>) -> Result<(), String> {
+/// Closes any active P2P host/guest session so peers immediately observe departure/handover.
+pub async fn close_active_session(state: &AppState) {
+    if let Some(share) = state.native_share.write().await.take() {
+        let _ = tauri::async_runtime::spawn_blocking(move || share.stop()).await;
+    }
     let prev = state.session.write().await.take();
     if let Some(session) = prev {
         match session {
@@ -128,6 +140,11 @@ pub async fn leave_room(state: State<'_, AppState>) -> Result<(), String> {
             ActiveSession::Guest { guest, .. } => guest.close().await,
         }
     }
+}
+
+#[tauri::command]
+pub async fn leave_room(state: State<'_, AppState>) -> Result<(), String> {
+    close_active_session(&state).await;
     Ok(())
 }
 
@@ -138,6 +155,16 @@ pub async fn admit_peer(state: State<'_, AppState>, peer_id: String) -> Result<(
         return Err("only room host can admit peers".into());
     };
     host.admit_peer(&peer_id).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn set_auto_admit(state: State<'_, AppState>, enabled: bool) -> Result<(), String> {
+    let guard = state.session.read().await;
+    let Some(ActiveSession::Host { host, .. }) = guard.as_ref() else {
+        return Err("only room host can change join approval".into());
+    };
+    host.set_auto_admit(enabled).await;
+    Ok(())
 }
 
 #[tauri::command]

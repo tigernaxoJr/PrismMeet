@@ -1,42 +1,33 @@
 <script setup lang="ts">
 import { computed } from "vue";
 
-/** Meet-style three-bar voice indicator. Bars rest as dots and grow with `level` while `active`. */
+/** Four-bar ascending signal meter. Bars light up in order as `level` rises while `active`. */
 const props = withDefaults(
   defineProps<{ level?: number; active?: boolean; size?: "sm" | "md"; tone?: "dark" | "light" }>(),
   { level: 0, active: false, size: "md", tone: "dark" },
 );
 
-const FACTORS = [0.55, 1, 0.55];
-const dims = computed(() => (props.size === "sm" ? { box: 20, min: 3, max: 9, w: 2.5 } : { box: 24, min: 3.5, max: 12, w: 3 }));
+const BARS = [0.35, 0.55, 0.78, 1];
+const dims = computed(() => (props.size === "sm" ? { h: 12, w: 2.5, gap: 1.5 } : { h: 14, w: 3, gap: 2 }));
 
-const heights = computed(() =>
-  FACTORS.map((f) => {
-    const lvl = props.active ? Math.max(0.15, props.level) : 0;
-    return dims.value.min + (dims.value.max - dims.value.min) * Math.min(1, lvl * 1.4) * f;
-  }),
-);
+const lit = computed(() => {
+  if (!props.active) return 0;
+  return Math.max(1, Math.ceil(Math.min(1, props.level * 1.6) * BARS.length));
+});
 </script>
 
 <template>
   <span
-    class="flex shrink-0 items-center justify-center rounded-full transition-colors duration-150"
-    :class="
-      active
-        ? 'bg-[#1a73e8]'
-        : tone === 'dark'
-          ? 'bg-black/55'
-          : 'bg-transparent'
-    "
-    :style="{ width: `${dims.box}px`, height: `${dims.box}px`, gap: `${dims.w * 0.7}px` }"
+    class="inline-flex shrink-0 items-end"
+    :style="{ height: `${dims.h}px`, gap: `${dims.gap}px` }"
     aria-hidden="true"
   >
     <span
-      v-for="(h, i) in heights"
+      v-for="(f, i) in BARS"
       :key="i"
-      class="rounded-full transition-[height] duration-100 ease-out"
-      :class="active || tone === 'dark' ? 'bg-white' : 'bg-[#5f6368]'"
-      :style="{ width: `${dims.w}px`, height: `${h}px` }"
+      class="rounded-[1px] transition-colors duration-75"
+      :class="i < lit ? 'bg-signal' : tone === 'dark' ? 'bg-white/25' : 'bg-fg-faint/50'"
+      :style="{ width: `${dims.w}px`, height: `${dims.h * f}px` }"
     />
   </span>
 </template>

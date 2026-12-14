@@ -6,6 +6,7 @@ members = [
     "crates/meetp2p-gateway",
     "crates/meetp2p-capture",
     "crates/meetp2p-native-share",
+    "crates/meetp2p-recorder",
     "src-tauri",
 ]
 
@@ -20,6 +21,7 @@ meetp2p-p2p = { path = "crates/meetp2p-p2p" }
 meetp2p-gateway = { path = "crates/meetp2p-gateway" }
 meetp2p-capture = { path = "crates/meetp2p-capture" }
 meetp2p-native-share = { path = "crates/meetp2p-native-share" }
+meetp2p-recorder = { path = "crates/meetp2p-recorder" }
 
 base64 = "0.22"
 iroh = "1"

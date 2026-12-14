@@ -54,9 +54,21 @@ pub fn run() {
         )
         .init();
 
-    tauri::Builder::default()
-        .manage(AppState::default())
+    let builder = tauri::Builder::default().manage(AppState::default());
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+    let builder = builder.manage(features::recorder::Recorder::default());
+    builder
         .invoke_handler(tauri::generate_handler![
+            #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+            features::recorder::recorder_start,
+            #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+            features::recorder::recorder_add_track,
+            #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+            features::recorder::recorder_push,
+            #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+            features::recorder::recorder_stop,
+            #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+            features::recorder::recorder_reveal,
             features::room::create_room,
             features::room::join_room,
             features::room::leave_room,
@@ -99,6 +111,14 @@ pub fn run() {
                 api.prevent_close();
                 let win = window.clone();
                 tauri::async_runtime::spawn(async move {
+                    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+                    {
+                        let app = win.app_handle().clone();
+                        let _ = tauri::async_runtime::spawn_blocking(move || {
+                            features::recorder::finish_on_close(&app)
+                        })
+                        .await;
+                    }
                     let state = win.state::<AppState>();
                     let _ = tokio::time::timeout(
                         Duration::from_secs(2),

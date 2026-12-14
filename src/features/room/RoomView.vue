@@ -12,6 +12,7 @@ import ParticipantTile from "@/features/room/ParticipantTile.vue";
 import VoiceBars from "@/features/room/VoiceBars.vue";
 import { useAudioLevels } from "@/features/room/useAudioLevels";
 import { useWebRtcMesh } from "@/features/room/useWebRtcMesh";
+import { useMeetingRecorder, type RecordedParticipant } from "@/features/recorder/useMeetingRecorder";
 import MIcon from "@/shared/MIcon.vue";
 import BrandMark from "@/shared/BrandMark.vue";
 import SwitchTrack from "@/shared/SwitchTrack.vue";
@@ -21,10 +22,12 @@ import MediaToggle from "@/features/room/MediaToggle.vue";
 import type { MIconName } from "@/shared/icons";
 import { avatarColor } from "@/shared/avatar";
 import {
+  recorderApi,
   roomApi,
   type NativeShareSupport,
   type NativeSource,
   type PeerSummary,
+  type RecordingSummary,
   type ResourceDescriptor,
   type RoomSessionInfo,
 } from "@/shared/tauri";
@@ -97,14 +100,20 @@ const pendingPeers = computed(() =>
   isHost.value ? peers.value.filter((p) => p.status === "waiting_approval") : [],
 );
 
-const joinedAt = Date.now();
-const elapsedText = computed(() => {
-  const s = Math.max(0, Math.floor((now.value.getTime() - joinedAt) / 1000));
+function errorText(err: unknown) {
+  return String(err).replace(/^Error:\s*/, "");
+}
+
+function formatDuration(seconds: number) {
+  const s = Math.max(0, Math.floor(seconds));
   const pad = (n: number) => String(n).padStart(2, "0");
   const h = Math.floor(s / 3600);
   const body = `${pad(Math.floor((s % 3600) / 60))}:${pad(s % 60)}`;
   return h ? `${h}:${body}` : body;
-});
+}
+
+const joinedAt = Date.now();
+const elapsedText = computed(() => formatDuration((now.value.getTime() - joinedAt) / 1000));
 
 function peerName(peerId: string) {
   if (peerId === props.session.peer_id) return props.session.display_name;
@@ -126,6 +135,113 @@ const meteredTracks = computed(() => {
   return tracks;
 });
 watch(meteredTracks, (tracks) => voice.sync(tracks), { immediate: true });
+
+// ---------------------------------------------------------------- recording (host only)
+
+const recorder = useMeetingRecorder((message) => showToast(`錄音發生錯誤：${message}`, "error"));
+const isRecording = computed(() => recorder.status.value === "recording" || recorder.status.value === "stopping");
+const recordingBusy = computed(() => recorder.status.value === "starting" || recorder.status.value === "stopping");
+const recordingElapsed = computed(() =>
+  recorder.startedAt.value === null ? "" : formatDuration((now.value.getTime() - recorder.startedAt.value) / 1000),
+);
+/** Guests: the host that told us it is recording. */
+const recordingHostId = ref<string | null>(null);
+const meetingRecorded = computed(() => isRecording.value || recordingHostId.value !== null);
+const hostPeerId = computed(() => peers.value.find((p) => p.role === "host")?.peer_id ?? null);
+const savedRecording = ref<RecordingSummary | null>(null);
+/** Peers already told that this meeting is being recorded. */
+const toldRecording = new Set<string>();
+
+const recordedParticipants = computed<RecordedParticipant[]>(() => [
+  { peerId: props.session.peer_id, name: props.session.display_name, isSelf: true, track: meteredTracks.value[props.session.peer_id] },
+  ...otherAdmittedPeerIds.value.map((pid) => ({
+    peerId: pid,
+    name: peerName(pid),
+    isSelf: false,
+    track: meteredTracks.value[pid] ?? null,
+  })),
+]);
+watch(recordedParticipants, (list) => recorder.sync(list));
+
+function tellRecording(peerIds: string[], on: boolean) {
+  for (const pid of peerIds) {
+    if (on) toldRecording.add(pid);
+    void roomApi.sendRtcSignal(pid, { recording: on }).catch(() => {});
+  }
+}
+
+// Peers hear "recording" the moment audio is captured and "stopped" the moment it is not.
+const capturing = computed(() => recorder.status.value === "recording");
+watch(
+  capturing,
+  (on) => {
+    if (on) {
+      tellRecording(otherAdmittedPeerIds.value, true);
+    } else {
+      tellRecording([...toldRecording], false);
+      toldRecording.clear();
+    }
+  },
+  { flush: "sync" },
+);
+// People admitted while recording are told too.
+watch(otherAdmittedPeerIds, (ids) => {
+  for (const pid of [...toldRecording]) if (!ids.includes(pid)) toldRecording.delete(pid);
+  if (capturing.value) tellRecording(ids.filter((pid) => !toldRecording.has(pid)), true);
+});
+
+async function toggleRecording() {
+  if (recorder.status.value === "recording") {
+    const summary = await stopRecording();
+    if (summary) savedRecording.value = summary;
+    return;
+  }
+  if (!isHost.value || recorder.status.value !== "idle") return;
+  savedRecording.value = null;
+  try {
+    await recorder.start(props.session.room_name, recordedParticipants.value);
+  } catch (err) {
+    showToast(`無法開始錄音：${errorText(err)}`, "error");
+    return;
+  }
+  if (capturing.value) {
+    pushMessage({ kind: "system", text: "你開始錄製會議音訊，所有成員都會看到錄音提示。", at: Date.now() });
+  }
+}
+
+/** Stops recording and finishes its files; peers are told right away. */
+async function stopRecording(): Promise<RecordingSummary | null> {
+  if (recorder.status.value !== "recording" && recorder.status.value !== "starting") return null;
+  try {
+    const summary = await recorder.stop();
+    if (summary) {
+      pushMessage({ kind: "system", text: `錄音已儲存：${summary.dir}`, at: Date.now() });
+      if (summary.errors.length) showToast(`部分錄音檔未完整儲存：${summary.errors.join("、")}`, "error");
+    }
+    return summary;
+  } catch (err) {
+    showToast(`錄音儲存失敗：${errorText(err)}`, "error");
+    return null;
+  }
+}
+
+async function revealRecording() {
+  try {
+    await recorderApi.reveal();
+  } catch (err) {
+    showToast(errorText(err), "error");
+  }
+}
+
+/** Guests: a recording notice from the host. The host stamps `from_peer_id`, so it cannot be forged. */
+function onRecordingNotice(fromPeerId: string, on: boolean) {
+  if (isHost.value || fromPeerId !== hostPeerId.value) return;
+  if (on === (recordingHostId.value === fromPeerId)) return;
+  recordingHostId.value = on ? fromPeerId : null;
+  const text = on ? `主辦人「${peerName(fromPeerId)}」正在錄製會議音訊` : "主辦人已停止錄音";
+  pushMessage({ kind: "system", text, at: Date.now() });
+  showToast(text);
+}
 
 function isLowQuality(peerId: string) {
   return rtc.peerQuality.value[peerId] === "low";
@@ -372,6 +488,8 @@ onMounted(async () => {
     switch (ev.event) {
       case "peers_updated":
         peers.value = ev.peers;
+        // The recording host left (or lost the role): their recording ended with them.
+        if (recordingHostId.value && recordingHostId.value !== hostPeerId.value) recordingHostId.value = null;
         break;
       case "chat_received":
         if (!ev.msg_id || !messages.value.some((m) => m.kind === "text" && m.id === ev.msg_id)) {
@@ -403,6 +521,10 @@ onMounted(async () => {
         };
         break;
       case "rtc_signal_received":
+        if ("recording" in ev.payload) {
+          onRecordingNotice(ev.from_peer_id, ev.payload.recording === true);
+          break;
+        }
         if (ev.payload.host_mute) showToast("主辦人已將你靜音");
         void rtc.handleSignal(ev.from_peer_id, ev.payload);
         break;
@@ -413,6 +535,7 @@ onMounted(async () => {
         lastResourceResult.value = ev;
         break;
       case "host_changed": {
+        recordingHostId.value = null;
         ticketChanged.value = true;
         emit("sessionUpdated", {
           ...props.session,
@@ -436,6 +559,7 @@ onMounted(async () => {
 
 onUnmounted(() => {
   unlisten?.();
+  void stopRecording();
   rtc.closeAll();
   voice.dispose();
   document.removeEventListener("fullscreenchange", onFullscreenChange);
@@ -569,7 +693,7 @@ async function startNativeShare(source: { kind: NativeSource["kind"]; id: string
   try {
     await rtc.publishNativeScreenShare(otherAdmittedPeerIds.value, source);
   } catch (err) {
-    nativeFallback.value = String(err).replace(/^Error:\s*/, "");
+    nativeFallback.value = errorText(err);
   } finally {
     startingShare.value = false;
   }
@@ -606,6 +730,8 @@ async function toggleScreenShare() {
 }
 
 async function leave() {
+  // Leaving ends the recording; open its folder, since this view (and its notice) goes away.
+  if (await stopRecording()) void revealRecording();
   rtc.closeAll();
   await roomApi.leaveRoom();
   emit("left");
@@ -640,6 +766,15 @@ async function leave() {
         簡報中
         <MIcon :name="rtc.screenAudioMode.value === 'none' ? 'volume_off' : 'volume'" :size="13" />
         <span class="text-signal/70">{{ rtc.screenAudioMode.value === "none" ? "未含音訊" : "含電腦音訊" }}</span>
+      </span>
+      <span
+        v-if="meetingRecorded"
+        class="flex shrink-0 items-center gap-1.5 rounded-md bg-coral/10 px-2 py-0.5 text-xs font-medium text-coral"
+        :title="isHost ? '正在錄製每位成員的麥克風，所有成員都看得到這個提示' : '主辦人正在錄製會議音訊'"
+      >
+        <span class="h-1.5 w-1.5 animate-pulse rounded-full bg-coral" />
+        錄音中
+        <span v-if="isRecording" class="font-mono text-coral/70">{{ recordingElapsed }}</span>
       </span>
 
       <div class="ml-auto flex shrink-0 items-center gap-2">
@@ -853,6 +988,19 @@ async function leave() {
             <MIcon :name="rtc.isPresenting.value ? 'stop_present' : 'present'" />
           </button>
 
+          <button
+            v-if="isHost"
+            type="button"
+            class="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl transition disabled:opacity-50"
+            :class="isRecording ? 'tone-off' : 'text-fg hover:bg-white/5'"
+            :title="isRecording ? '停止錄音' : '錄製會議音訊（每位成員各存一個檔案）'"
+            :aria-pressed="isRecording"
+            :disabled="recordingBusy"
+            @click="toggleRecording"
+          >
+            <MIcon :name="isRecording ? 'record_stop' : 'record'" />
+          </button>
+
           <span class="mx-1 h-7 w-px shrink-0 bg-line-strong" />
 
           <button
@@ -944,37 +1092,74 @@ async function leave() {
           </div>
         </div>
 
-        <!-- Echo hint while presenting computer audio with the mic on -->
         <div
-          v-if="showEchoHint"
-          class="absolute bottom-[84px] right-3 z-30 surface-pop w-[min(360px,calc(100%-1.5rem))] rounded-2xl p-4 text-sm"
+          v-if="showEchoHint || savedRecording"
+          class="absolute bottom-[84px] right-3 z-30 flex w-[min(360px,calc(100%-1.5rem))] flex-col gap-2 text-sm"
         >
-          <div class="flex items-start gap-3">
-            <span class="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-amber/15 text-amber">
-              <MIcon name="volume" :size="18" />
-            </span>
-            <div class="flex-1 leading-relaxed">
-              <p class="font-medium">你正在分享電腦音訊</p>
-              <p class="mt-1 text-fg-muted">
-                喇叭播出的聲音會被麥克風再收一次，其他人會聽到回音。請戴耳機，或在不說話時將麥克風靜音。
-              </p>
+          <!-- Recording finished -->
+          <div v-if="savedRecording" class="surface-pop rounded-2xl p-4">
+            <div class="flex items-start gap-3">
+              <span class="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-signal/15 text-signal">
+                <MIcon name="check" :size="18" />
+              </span>
+              <div class="min-w-0 flex-1 leading-relaxed">
+                <p class="font-medium">錄音已儲存</p>
+                <p class="mt-1 text-fg-muted">
+                  <template v-if="savedRecording.tracks.length">
+                    {{ savedRecording.tracks.length }} 位成員各一個檔案 · {{ formatDuration(savedRecording.durationMs / 1000) }}
+                  </template>
+                  <template v-else>錄音期間沒有人開麥克風，沒有錄到聲音。</template>
+                </p>
+                <p class="mt-1 truncate font-mono text-[11px] text-fg-faint" :title="savedRecording.dir">
+                  {{ savedRecording.dir }}
+                </p>
+              </div>
+              <button
+                type="button"
+                class="btn-ghost -mr-1 -mt-1 h-7 w-7 shrink-0 rounded-lg"
+                title="關閉"
+                @click="savedRecording = null"
+              >
+                <MIcon name="close" :size="16" />
+              </button>
+            </div>
+            <div class="mt-3 flex justify-end font-medium">
+              <button type="button" class="btn-primary rounded-lg px-3 py-2" @click="revealRecording">
+                <MIcon name="folder" :size="16" />
+                開啟資料夾
+              </button>
             </div>
           </div>
-          <div class="mt-3 flex justify-end gap-2 font-medium">
-            <button
-              type="button"
-              class="btn-ghost rounded-lg px-3 py-2"
-              @click="echoHintDismissed = true"
-            >
-              我有戴耳機
-            </button>
-            <button
-              type="button"
-              class="btn-primary rounded-lg px-3 py-2"
-              @click="muteMicForPresentation"
-            >
-              將麥克風靜音
-            </button>
+
+          <!-- Echo hint while presenting computer audio with the mic on -->
+          <div v-if="showEchoHint" class="surface-pop rounded-2xl p-4">
+            <div class="flex items-start gap-3">
+              <span class="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-amber/15 text-amber">
+                <MIcon name="volume" :size="18" />
+              </span>
+              <div class="flex-1 leading-relaxed">
+                <p class="font-medium">你正在分享電腦音訊</p>
+                <p class="mt-1 text-fg-muted">
+                  喇叭播出的聲音會被麥克風再收一次，其他人會聽到回音。請戴耳機，或在不說話時將麥克風靜音。
+                </p>
+              </div>
+            </div>
+            <div class="mt-3 flex justify-end gap-2 font-medium">
+              <button
+                type="button"
+                class="btn-ghost rounded-lg px-3 py-2"
+                @click="echoHintDismissed = true"
+              >
+                我有戴耳機
+              </button>
+              <button
+                type="button"
+                class="btn-primary rounded-lg px-3 py-2"
+                @click="muteMicForPresentation"
+              >
+                將麥克風靜音
+              </button>
+            </div>
           </div>
         </div>
       </section>

@@ -100,6 +100,48 @@ export const roomApi = {
     listen<RoomEvent>("meetp2p://room-event", (e) => handler(e.payload)),
 };
 
+export interface RecordingTrack {
+  displayName: string;
+  path: string;
+  frames: number;
+  /** Time the voice gate kept (speech plus its preroll and hangover). */
+  speechMs: number;
+  bytes: number;
+}
+
+export interface RecordingSummary {
+  dir: string;
+  durationMs: number;
+  tracks: RecordingTrack[];
+  /** Tracks that could not be finished cleanly. */
+  errors: string[];
+}
+
+export interface RecordingStart {
+  /** Local start time as the user reads it; names the folder. */
+  stamp: string;
+  roomName: string;
+  /** Wall-clock time of the timeline's first sample. */
+  startedAtMs: number;
+  /** `wav` stores lossless PCM, for tuning the voice gate. */
+  format?: "opus" | "wav";
+}
+
+/** Host-side meeting recording: one file per participant on one timeline (see features/recorder.rs). */
+export const recorderApi = {
+  /** Returns the recording folder. */
+  start: (options: RecordingStart) => invoke<string>("recorder_start", { options }),
+  addTrack: (peerId: string, displayName: string, isSelf: boolean) =>
+    invoke<number>("recorder_add_track", { peerId, displayName, isSelf }),
+  /** One 100 ms chunk of 16 kHz mono s16le; `seq` is its number on the session timeline. */
+  push: (track: number, seq: number, pcm: ArrayBuffer) =>
+    invoke<void>("recorder_push", pcm, {
+      headers: { "x-recorder-track": String(track), "x-recorder-seq": String(seq) },
+    }),
+  stop: () => invoke<RecordingSummary | null>("recorder_stop"),
+  reveal: () => invoke<void>("recorder_reveal"),
+};
+
 export type RegisterResourceInput =
   | {
       kind: "private_ai";

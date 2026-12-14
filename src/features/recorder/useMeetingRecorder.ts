@@ -1,6 +1,7 @@
 /// <reference types="vite/client" />
 import { ref } from "vue";
 import { recorderApi, type RecordingSummary } from "@/shared/tauri";
+import { ChunkUploader, type UploadTarget } from "./uploader";
 import workletUrl from "./pcm.worklet.js?url&no-inline";
 
 export const RECORDER_RATE = 48_000;
@@ -10,6 +11,8 @@ export const CHUNK_FRAMES = 4_800;
 const LEAD_SECONDS = 0.15;
 /** How long stop waits for the worklets' last chunks before closing anyway. */
 const DRAIN_MS = 2_000;
+/** Audio waiting this long for Rust means it cannot keep up with this many tracks. */
+const OVERLOAD_LAG_MS = 3_000;
 
 export interface RecordedParticipant {
   peerId: string;
@@ -19,23 +22,29 @@ export interface RecordedParticipant {
   track: MediaStreamTrack | null;
 }
 
-interface Lane {
+export interface RecorderOptions {
+  onError: (message: string) => void;
+  /** Participants past this many own tracks share the mixed track (the host never is mixed). */
+  maxSeparate: () => number;
+  /** Called once when Rust falls behind; participants recorded from then on are mixed. */
+  onOverload: () => void;
+}
+
+/** One worklet producing one recorder track (a participant's own, or the shared mix). */
+interface Lane extends UploadTarget {
   node: AudioWorkletNode;
-  source: MediaStreamAudioSourceNode | null;
-  trackId: string | null;
-  /** Serializes this participant's pushes. */
-  tail: Promise<void>;
   /** Resolves when the worklet has posted its last chunk. */
   done: Promise<void>;
 }
 
-export type RecorderStatus = "idle" | "starting" | "recording" | "stopping";
-
-/** Chunk numbers on one timeline for every participant (see pcm.worklet.js). */
-export function firstChunk(context: BaseAudioContext, timelineStart: number) {
-  const ahead = (context.currentTime + LEAD_SECONDS) * RECORDER_RATE - timelineStart;
-  return Math.max(0, Math.ceil(ahead / CHUNK_FRAMES));
+/** A participant's audio going into a lane. */
+interface Feed {
+  lane: Lane;
+  source: MediaStreamAudioSourceNode | null;
+  trackId: string | null;
 }
+
+export type RecorderStatus = "idle" | "starting" | "recording" | "stopping";
 
 /** `2026-12-14 15.30.05` in local time, for the folder name. */
 function stamp(ms: number) {
@@ -48,17 +57,26 @@ function stamp(ms: number) {
  * Records each participant's mic as its own file on the host (Rust encodes; see
  * src-tauri/src/features/recorder.rs). A participant gets a track once they first have audio,
  * and keeps it: mic off, leaving and rejoining all continue the same file, as silence meanwhile.
+ * Past `maxSeparate` participants (or once Rust falls behind), newcomers share one mixed track;
+ * Web Audio sums everything connected to the mixed worklet.
  */
-export function useMeetingRecorder(onError: (message: string) => void) {
+export function useMeetingRecorder({ onError, maxSeparate, onOverload }: RecorderOptions) {
   const status = ref<RecorderStatus>("idle");
   /** Wall-clock time of the recording's first sample. */
   const startedAt = ref<number | null>(null);
+  /** Participants recorded into the mixed track. */
+  const mixedCount = ref(0);
   let context: AudioContext | null = null;
   let sink: GainNode | null = null;
+  let uploader: ChunkUploader | null = null;
+  let watchdog: ReturnType<typeof setInterval> | null = null;
   let timelineStart = 0;
   let starting: Promise<unknown> | null = null;
   let reported = false;
-  const lanes = new Map<string, Lane>();
+  let overloaded = false;
+  const lanes: Lane[] = [];
+  let mixLane: Lane | null = null;
+  const feeds = new Map<string, Feed>();
 
   function report(error: unknown) {
     if (reported) return;
@@ -71,6 +89,7 @@ export function useMeetingRecorder(onError: (message: string) => void) {
     if (status.value !== "idle") return null;
     status.value = "starting";
     reported = false;
+    overloaded = false;
     const ctx = new AudioContext({ sampleRate: RECORDER_RATE });
     const run = (async () => {
       await ctx.audioWorklet.addModule(workletUrl);
@@ -83,6 +102,13 @@ export function useMeetingRecorder(onError: (message: string) => void) {
       sink = ctx.createGain();
       sink.gain.value = 0;
       sink.connect(ctx.destination);
+      const up = new ChunkUploader(report);
+      uploader = up;
+      watchdog = setInterval(() => {
+        if (overloaded || up.lagMs() < OVERLOAD_LAG_MS) return;
+        overloaded = true;
+        onOverload();
+      }, 1_000);
       context = ctx;
       startedAt.value = startedAtMs;
       status.value = "recording";
@@ -108,24 +134,42 @@ export function useMeetingRecorder(onError: (message: string) => void) {
     for (const p of participants) {
       present.add(p.peerId);
       const live = p.track?.readyState === "live" ? p.track : null;
-      const lane = lanes.get(p.peerId) ?? (live ? openLane(context, p) : null);
-      if (lane) connect(context, lane, live);
+      const feed = feeds.get(p.peerId) ?? (live ? assign(context, p) : null);
+      if (feed) connect(context, feed, live);
     }
-    for (const [peerId, lane] of lanes) {
-      if (!present.has(peerId)) connect(context, lane, null);
+    for (const [peerId, feed] of feeds) {
+      if (!present.has(peerId)) connect(context, feed, null);
     }
   }
 
-  function connect(ctx: AudioContext, lane: Lane, track: MediaStreamTrack | null) {
-    if (lane.trackId === (track?.id ?? null)) return;
-    lane.source?.disconnect();
-    lane.source = track ? ctx.createMediaStreamSource(new MediaStream([track])) : null;
-    lane.source?.connect(lane.node);
-    lane.trackId = track?.id ?? null;
+  function assign(ctx: AudioContext, p: RecordedParticipant): Feed {
+    const separate = lanes.length - (mixLane ? 1 : 0);
+    const mixed = !p.isSelf && (overloaded || separate >= maxSeparate());
+    const lane = mixed ? (mixLane ??= openLane(ctx)) : openLane(ctx);
+    void recorderApi.addTrack(p.peerId, p.name, p.isSelf, mixed).then(
+      (index) => void (lane.index = index),
+      (error: unknown) => {
+        if (lane.index === null) lane.failed = true;
+        report(error);
+      },
+    );
+    if (mixed) mixedCount.value++;
+    const feed: Feed = { lane, source: null, trackId: null };
+    feeds.set(p.peerId, feed);
+    return feed;
   }
 
-  function openLane(ctx: AudioContext, p: RecordedParticipant): Lane {
-    const firstSeq = firstChunk(ctx, timelineStart);
+  function connect(ctx: AudioContext, feed: Feed, track: MediaStreamTrack | null) {
+    if (feed.trackId === (track?.id ?? null)) return;
+    feed.source?.disconnect();
+    feed.source = track ? ctx.createMediaStreamSource(new MediaStream([track])) : null;
+    feed.source?.connect(feed.lane.node);
+    feed.trackId = track?.id ?? null;
+  }
+
+  function openLane(ctx: AudioContext): Lane {
+    const ahead = (ctx.currentTime + LEAD_SECONDS) * RECORDER_RATE - timelineStart;
+    const firstSeq = Math.max(0, Math.ceil(ahead / CHUNK_FRAMES));
     const node = new AudioWorkletNode(ctx, "recorder-pcm", {
       channelCount: 1,
       channelCountMode: "explicit",
@@ -133,53 +177,47 @@ export function useMeetingRecorder(onError: (message: string) => void) {
       processorOptions: { startFrame: timelineStart + firstSeq * CHUNK_FRAMES, firstSeq, skipSilence: true },
     });
     node.connect(sink!);
-    let index: number | null = null;
     let finished!: () => void;
-    const lane: Lane = {
-      node,
-      source: null,
-      trackId: null,
-      tail: recorderApi.addTrack(p.peerId, p.name, p.isSelf).then((i) => void (index = i), report),
-      done: new Promise<void>((resolve) => (finished = resolve)),
-    };
+    const lane: Lane = { index: null, failed: false, node, done: new Promise<void>((resolve) => (finished = resolve)) };
     node.port.onmessage = ({ data }: MessageEvent<{ seq: number; pcm: ArrayBuffer } | { done: true }>) => {
-      if ("done" in data) {
-        finished();
-        return;
-      }
-      lane.tail = lane.tail.then(() => (index === null ? undefined : recorderApi.push(index, data.seq, data.pcm))).catch(report);
+      if ("done" in data) finished();
+      else uploader?.add(lane, data.seq, data.pcm);
     };
     node.onprocessorerror = () => {
       report("錄音處理器停止運作");
       finished();
     };
-    lanes.set(p.peerId, lane);
+    lanes.push(lane);
     return lane;
   }
 
   /** Stops and finishes every file; null when nothing was recording. */
   async function stop(): Promise<RecordingSummary | null> {
     if (starting) await starting.catch(() => {});
-    if (status.value !== "recording" || !context) return null;
+    if (status.value !== "recording" || !context || !uploader) return null;
     status.value = "stopping";
     const ctx = context;
-    const all = [...lanes.values()];
+    const up = uploader;
     try {
-      for (const lane of all) {
-        lane.source?.disconnect();
-        lane.node.port.postMessage("stop");
-      }
+      for (const feed of feeds.values()) feed.source?.disconnect();
+      for (const lane of lanes) lane.node.port.postMessage("stop");
       let timer: ReturnType<typeof setTimeout> | undefined;
       await Promise.race([
-        Promise.all(all.map((lane) => lane.done)),
+        Promise.all(lanes.map((lane) => lane.done)),
         new Promise<void>((resolve) => (timer = setTimeout(resolve, DRAIN_MS))),
       ]);
       clearTimeout(timer);
-      await Promise.all(all.map((lane) => lane.tail));
+      await up.close();
       return await recorderApi.stop();
     } finally {
-      for (const lane of all) lane.node.port.onmessage = null;
-      lanes.clear();
+      if (watchdog) clearInterval(watchdog);
+      watchdog = null;
+      for (const lane of lanes) lane.node.port.onmessage = null;
+      lanes.length = 0;
+      mixLane = null;
+      feeds.clear();
+      mixedCount.value = 0;
+      uploader = null;
       context = null;
       sink = null;
       startedAt.value = null;
@@ -188,5 +226,5 @@ export function useMeetingRecorder(onError: (message: string) => void) {
     }
   }
 
-  return { status, startedAt, start, sync, stop };
+  return { status, startedAt, mixedCount, start, sync, stop };
 }

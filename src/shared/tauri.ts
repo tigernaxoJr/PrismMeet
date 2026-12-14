@@ -102,6 +102,8 @@ export const roomApi = {
 
 export interface RecordingTrack {
   displayName: string;
+  /** The shared mixed track: who is in it (empty for a participant's own track). */
+  mixed: string[];
   path: string;
   frames: number;
   /** Time the voice gate kept (speech plus its preroll and hangover). */
@@ -131,13 +133,11 @@ export interface RecordingStart {
 export const recorderApi = {
   /** Returns the recording folder. */
   start: (options: RecordingStart) => invoke<string>("recorder_start", { options }),
-  addTrack: (peerId: string, displayName: string, isSelf: boolean) =>
-    invoke<number>("recorder_add_track", { peerId, displayName, isSelf }),
-  /** One 100 ms chunk of 16 kHz mono s16le; `seq` is its number on the session timeline. */
-  push: (track: number, seq: number, pcm: ArrayBuffer) =>
-    invoke<void>("recorder_push", pcm, {
-      headers: { "x-recorder-track": String(track), "x-recorder-seq": String(seq) },
-    }),
+  /** `mixed` puts the participant in the shared mixed track instead of their own file. */
+  addTrack: (peerId: string, displayName: string, isSelf: boolean, mixed = false) =>
+    invoke<number>("recorder_add_track", { peerId, displayName, isSelf, mixed }),
+  /** Chunks of every track in one body; built by `ChunkUploader` (features/recorder/uploader.ts). */
+  push: (body: ArrayBuffer) => invoke<void>("recorder_push", body),
   stop: () => invoke<RecordingSummary | null>("recorder_stop"),
   reveal: () => invoke<void>("recorder_reveal"),
 };

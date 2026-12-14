@@ -63,6 +63,8 @@ pub struct TrackStats {
     pub frames: u64,
     pub kept_frames: u64,
     pub payload_bytes: u64,
+    /// Frames that ran the Opus encoder; silence in DTX is written without it.
+    pub encoded_frames: u64,
 }
 
 pub struct Finished<W> {
@@ -127,6 +129,7 @@ impl<W: Write> TrackRecorder<W> {
             None => Vec::new(),
         };
         let tail = drained.into_iter().map(|out| self.encode(out)).collect::<Result<_, _>>()?;
+        self.stats.encoded_frames = self.ogg.encoded_frames();
         let writer = self.ogg.finish()?;
         Ok(Finished { stats: self.stats, tail, writer })
     }
@@ -232,5 +235,8 @@ mod tests {
         let (gated, _) = encode(&frames, TrackConfig { gate: Some(GateConfig::default()), ..TrackConfig::default() });
         assert_eq!(gated.frames, 500);
         assert!(gated.payload_bytes * 5 < plain.payload_bytes, "gated {gated:?} vs plain {plain:?}");
+        // Gated hiss is digital silence: past the first few frames, libopus is not even called.
+        assert!(gated.encoded_frames < 50, "gated {gated:?}");
+        assert_eq!(plain.encoded_frames, 500);
     }
 }

@@ -6,6 +6,9 @@
 //! sample for sample. Chunks a participant did not send (not yet joined, mic off, silence the
 //! WebView skipped) are filled in as silence.
 //!
+//! Past the host's limit of separate tracks, further participants share one mixed track, so
+//! the cost of a big meeting stays bounded and nobody goes unrecorded.
+//!
 //! Files are gated Ogg Opus (see `meetp2p-recorder`), or lossless WAV for tuning that gate.
 
 use std::collections::HashMap;
@@ -23,6 +26,9 @@ use tauri::{AppHandle, Manager, State};
 const FRAMES_PER_CHUNK: usize = 5;
 const CHUNK_MS: u64 = FRAMES_PER_CHUNK as u64 * FRAME_MS as u64;
 const CHUNK_BYTES: usize = FRAMES_PER_CHUNK * FRAME_SAMPLES * 2;
+/// One chunk in a push: track index (u32 LE), chunk number (u32 LE), then the PCM.
+const ENTRY_BYTES: usize = 8 + CHUNK_BYTES;
+const MIX_NAME: &str = "其他成員（混音）";
 
 #[derive(Default)]
 pub struct Recorder {
@@ -64,6 +70,8 @@ pub struct RecordingSummary {
 #[serde(rename_all = "camelCase")]
 pub struct TrackSummary {
     display_name: String,
+    /// For the mixed track: who is in it.
+    mixed: Vec<String>,
     path: String,
     frames: u64,
     /// Time the voice gate kept (speech plus its preroll and hangover).
@@ -79,6 +87,7 @@ struct Session {
     format: Format,
     tracks: Vec<Arc<Mutex<Track>>>,
     by_peer: HashMap<String, usize>,
+    mix: Option<usize>,
 }
 
 struct Track {
@@ -90,10 +99,19 @@ struct Track {
 }
 
 struct TrackMeta {
-    peer_id: String,
+    /// `None` for the mixed track.
+    peer_id: Option<String>,
     display_name: String,
     is_self: bool,
     file: String,
+    /// Participants recorded into the mixed track.
+    members: Vec<Member>,
+}
+
+#[derive(Serialize)]
+struct Member {
+    peer_id: String,
+    display_name: String,
 }
 
 struct TrackDone {
@@ -120,10 +138,12 @@ struct Manifest<'a> {
 #[derive(Serialize)]
 struct ManifestTrack<'a> {
     file: &'a str,
-    peer_id: &'a str,
+    peer_id: Option<&'a str>,
     display_name: &'a str,
     is_self: bool,
     speech_ms: u64,
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    mixed: &'a [Member],
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> Result<MutexGuard<'_, T>, String> {
@@ -154,79 +174,71 @@ pub fn recorder_start(
         format: options.format,
         tracks: Vec::new(),
         by_peer: HashMap::new(),
+        mix: None,
     });
     Ok(shown)
 }
 
-/// Opens (or reopens, after a rejoin) the participant's file; returns the track index for pushes.
+/// Opens (or reopens, after a rejoin) the participant's file, or with `mixed` adds them to the
+/// shared mixed track; returns the track index for pushes.
 #[tauri::command]
 pub fn recorder_add_track(
     state: State<'_, Recorder>,
     peer_id: String,
     display_name: String,
     is_self: bool,
+    mixed: bool,
 ) -> Result<usize, String> {
     let mut guard = lock(&state.session)?;
     let session = guard.as_mut().ok_or("目前沒有進行中的錄音")?;
-    if let Some(&index) = session.by_peer.get(&peer_id) {
-        return Ok(index);
-    }
-    let index = session.tracks.len();
-    let extension = match session.format {
-        Format::Opus => "opus",
-        Format::Wav => "wav",
-    };
-    let file = format!("{:02} {}.{extension}", index + 1, safe_name(&display_name, 40, "participant"));
-    let writer = File::create_new(session.dir.join(&file)).map_err(|e| e.to_string())?;
-    let sink = match session.format {
-        Format::Opus => Sink::Opus(
-            TrackRecorder::new(BufWriter::new(writer), TrackConfig::default()).map_err(|e| e.to_string())?,
-        ),
-        Format::Wav => Sink::Wav(Wav::new(writer).map_err(|e| e.to_string())?),
-    };
-    session.tracks.push(Arc::new(Mutex::new(Track {
-        meta: TrackMeta { peer_id: peer_id.clone(), display_name, is_self, file },
-        sink: Some(sink),
-        next_chunk: 0,
-    })));
-    session.by_peer.insert(peer_id, index);
-    Ok(index)
+    session.add_track(peer_id, display_name, is_self, mixed)
 }
 
-/// Raw body: one 100 ms chunk of 16 kHz mono s16le. Headers: `x-recorder-track` (index from
-/// `recorder_add_track`) and `x-recorder-seq` (chunk number on the session timeline).
+/// Raw body: chunks of every track, each `ENTRY_BYTES`: track index from `recorder_add_track`
+/// and chunk number on the session timeline (both u32 LE), then 100 ms of 16 kHz mono s16le.
+/// One call carries every participant, so the IPC rate does not grow with the meeting.
 #[tauri::command]
 pub async fn recorder_push(state: State<'_, Recorder>, request: Request<'_>) -> Result<(), String> {
-    let InvokeBody::Raw(pcm) = request.body() else {
+    let InvokeBody::Raw(body) = request.body() else {
         return Err("expected a raw PCM body".into());
     };
-    if pcm.len() != CHUNK_BYTES {
-        return Err(format!("expected {CHUNK_BYTES} bytes, got {}", pcm.len()));
+    if body.is_empty() || body.len() % ENTRY_BYTES != 0 {
+        return Err(format!("expected a multiple of {ENTRY_BYTES} bytes, got {}", body.len()));
     }
-    let header = |name: &str| {
-        request
-            .headers()
-            .get(name)
-            .and_then(|v| v.to_str().ok())
-            .ok_or_else(|| format!("invalid {name} header"))
-    };
-    let index = header("x-recorder-track")?.parse::<usize>().map_err(|e| e.to_string())?;
-    let chunk = header("x-recorder-seq")?.parse::<u64>().map_err(|e| e.to_string())?;
-    let track = {
+    let (tracks, limit) = {
         let guard = lock(&state.session)?;
         let session = guard.as_ref().ok_or("no recording in progress")?;
         // Chunks cannot come from the future; the margin covers audio clock drift.
         let elapsed = session.started.elapsed().as_millis() as u64 / CHUNK_MS;
-        if chunk > elapsed + elapsed / 100 + 100 {
-            return Err(format!("chunk {chunk} is ahead of the recording ({elapsed} chunks so far)"));
-        }
-        Arc::clone(session.tracks.get(index).ok_or("unknown recorder track")?)
+        (session.tracks.clone(), elapsed + elapsed / 100 + 100)
     };
-    let pcm = pcm.clone();
+    let body = body.clone();
     // Encoding (and filling a long gap) is CPU work; keep it off the async workers.
-    tauri::async_runtime::spawn_blocking(move || lock(&track)?.write(chunk, &pcm))
+    tauri::async_runtime::spawn_blocking(move || write_batch(&tracks, &body, limit))
         .await
         .map_err(|e| e.to_string())?
+}
+
+/// Writes every entry it can; one bad entry does not lose the others. Returns the first error.
+fn write_batch(tracks: &[Arc<Mutex<Track>>], body: &[u8], limit: u64) -> Result<(), String> {
+    let mut first_error = None;
+    for entry in body.as_chunks::<ENTRY_BYTES>().0 {
+        let (head, pcm) = entry.split_at(8);
+        let index = u32::from_le_bytes(head[..4].try_into().expect("4 bytes")) as usize;
+        let chunk = u64::from(u32::from_le_bytes(head[4..].try_into().expect("4 bytes")));
+        let result = if chunk > limit {
+            Err(format!("chunk {chunk} is ahead of the recording"))
+        } else {
+            match tracks.get(index) {
+                Some(track) => lock(track).and_then(|mut t| t.write(chunk, pcm)),
+                None => Err(format!("unknown recorder track {index}")),
+            }
+        };
+        if let Err(error) = result {
+            first_error.get_or_insert(error);
+        }
+    }
+    first_error.map_or(Ok(()), Err)
 }
 
 #[tauri::command]
@@ -263,6 +275,45 @@ pub fn finish_on_close(app: &AppHandle) {
 }
 
 impl Session {
+    fn add_track(&mut self, peer_id: String, display_name: String, is_self: bool, mixed: bool) -> Result<usize, String> {
+        if let Some(&index) = self.by_peer.get(&peer_id) {
+            return Ok(index);
+        }
+        let index = match (mixed, self.mix) {
+            (true, Some(mix)) => mix,
+            (true, None) => {
+                let mix = self.open_track(None, MIX_NAME.to_owned(), false)?;
+                self.mix = Some(mix);
+                mix
+            }
+            (false, _) => self.open_track(Some(peer_id.clone()), display_name.clone(), is_self)?,
+        };
+        if mixed {
+            lock(&self.tracks[index])?.meta.members.push(Member { peer_id: peer_id.clone(), display_name });
+        }
+        self.by_peer.insert(peer_id, index);
+        Ok(index)
+    }
+
+    fn open_track(&mut self, peer_id: Option<String>, display_name: String, is_self: bool) -> Result<usize, String> {
+        let index = self.tracks.len();
+        let extension = match self.format {
+            Format::Opus => "opus",
+            Format::Wav => "wav",
+        };
+        let file = format!("{:02} {}.{extension}", index + 1, safe_name(&display_name, 40, "participant"));
+        let writer = File::create_new(self.dir.join(&file)).map_err(|e| e.to_string())?;
+        let sink = match self.format {
+            Format::Opus => Sink::Opus(
+                TrackRecorder::new(BufWriter::new(writer), TrackConfig::default()).map_err(|e| e.to_string())?,
+            ),
+            Format::Wav => Sink::Wav(Wav::new(writer).map_err(|e| e.to_string())?),
+        };
+        let meta = TrackMeta { peer_id, display_name, is_self, file, members: Vec::new() };
+        self.tracks.push(Arc::new(Mutex::new(Track { meta, sink: Some(sink), next_chunk: 0 })));
+        Ok(index)
+    }
+
     fn finish(self) -> RecordingSummary {
         // A push still in flight holds its track's lock; waiting for it keeps its chunk.
         let mut tracks: Vec<_> =
@@ -278,6 +329,7 @@ impl Session {
                     let speech_ms = done.kept_frames * u64::from(FRAME_MS);
                     summaries.push(TrackSummary {
                         display_name: track.meta.display_name.clone(),
+                        mixed: track.meta.members.iter().map(|m| m.display_name.clone()).collect(),
                         path: path.to_string_lossy().into_owned(),
                         frames: done.frames,
                         speech_ms,
@@ -285,10 +337,11 @@ impl Session {
                     });
                     listed.push(ManifestTrack {
                         file: &track.meta.file,
-                        peer_id: &track.meta.peer_id,
+                        peer_id: track.meta.peer_id.as_deref(),
                         display_name: &track.meta.display_name,
                         is_self: track.meta.is_self,
                         speech_ms,
+                        mixed: &track.meta.members,
                     });
                 }
                 Err(error) => errors.push(format!("{}：{error}", track.meta.display_name)),
@@ -498,33 +551,39 @@ mod tests {
             format,
             tracks: Vec::new(),
             by_peer: HashMap::new(),
+            mix: None,
         };
         (session, dir)
     }
 
-    fn add(session: &mut Session, peer: &str, sink: Sink) {
-        let file = format!("{peer}.bin");
-        let index = session.tracks.len();
-        session.tracks.push(Arc::new(Mutex::new(Track {
-            meta: TrackMeta { peer_id: peer.into(), display_name: peer.into(), is_self: false, file },
-            sink: Some(sink),
-            next_chunk: 0,
-        })));
-        session.by_peer.insert(peer.into(), index);
+    fn add(session: &mut Session, peer: &str) -> usize {
+        session.add_track(peer.into(), peer.into(), false, false).unwrap()
+    }
+
+    fn entry(track: u32, chunk: u32, fill: u8) -> Vec<u8> {
+        let mut entry = track.to_le_bytes().to_vec();
+        entry.extend(chunk.to_le_bytes());
+        entry.extend(vec![fill; CHUNK_BYTES]);
+        entry
     }
 
     #[test]
     fn tracks_are_padded_to_one_timeline() {
         let (mut session, dir) = session(Format::Wav);
-        for peer in ["a", "b"] {
-            add(&mut session, peer, Sink::Wav(Wav::new(File::create(dir.join(format!("{peer}.bin"))).unwrap()).unwrap()));
-        }
-        let chunk = vec![1u8; CHUNK_BYTES];
-        // `a` joins late (chunk 3); `b` speaks at chunk 0 and then goes quiet.
-        session.tracks[0].lock().unwrap().write(3, &chunk).unwrap();
-        session.tracks[0].lock().unwrap().write(7, &chunk).unwrap();
-        session.tracks[1].lock().unwrap().write(0, &chunk).unwrap();
-        assert!(session.tracks[0].lock().unwrap().write(5, &chunk).is_err());
+        let (a, b) = (add(&mut session, "a"), add(&mut session, "b"));
+        assert_eq!(add(&mut session, "a"), a, "a rejoin continues the same file");
+        // `a` joins late (chunk 3); `b` speaks at chunk 0 and then goes quiet. One push, interleaved.
+        let mut body = entry(a as u32, 3, 1);
+        body.extend(entry(b as u32, 0, 1));
+        body.extend(entry(a as u32, 7, 1));
+        write_batch(&session.tracks, &body, 100).unwrap();
+        // A stale chunk, an unknown track and a chunk from the future fail; the good entry still lands.
+        let mut bad = entry(a as u32, 5, 1);
+        bad.extend(entry(9, 0, 1));
+        bad.extend(entry(b as u32, 101, 1));
+        bad.extend(entry(b as u32, 4, 2));
+        assert!(write_batch(&session.tracks, &bad, 100).is_err());
+        assert_eq!(session.tracks[b].lock().unwrap().next_chunk, 5);
 
         let summary = session.finish();
         assert!(summary.errors.is_empty(), "{:?}", summary.errors);
@@ -533,7 +592,7 @@ mod tests {
             assert_eq!(track.frames, 8 * FRAMES_PER_CHUNK as u64);
             assert_eq!(track.bytes, 44 + 8 * CHUNK_BYTES as u64);
         }
-        let a = fs::read(dir.join("a.bin")).unwrap();
+        let a = fs::read(dir.join("01 a.wav")).unwrap();
         assert!(a[44..44 + 3 * CHUNK_BYTES].iter().all(|&b| b == 0));
         assert!(a[44 + 3 * CHUNK_BYTES..44 + 4 * CHUNK_BYTES].iter().all(|&b| b == 1));
         let manifest: serde_json::Value = serde_json::from_slice(&fs::read(dir.join("recording.json")).unwrap()).unwrap();
@@ -545,13 +604,35 @@ mod tests {
     #[test]
     fn opus_track_fills_a_late_start() {
         let (mut session, dir) = session(Format::Opus);
-        let writer = BufWriter::new(File::create(dir.join("a.bin")).unwrap());
-        add(&mut session, "a", Sink::Opus(TrackRecorder::new(writer, TrackConfig::default()).unwrap()));
+        let a = add(&mut session, "a");
         // Joins 30 minutes in.
-        session.tracks[0].lock().unwrap().write(18_000, &vec![0u8; CHUNK_BYTES]).unwrap();
+        session.tracks[a].lock().unwrap().write(18_000, &vec![0u8; CHUNK_BYTES]).unwrap();
         let summary = session.finish();
         assert!(summary.errors.is_empty(), "{:?}", summary.errors);
         assert_eq!(summary.tracks[0].frames, 18_001 * FRAMES_PER_CHUNK as u64);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn participants_past_the_limit_share_one_mixed_track() {
+        let (mut session, dir) = session(Format::Wav);
+        let a = add(&mut session, "a");
+        let c = session.add_track("c".into(), "Carol".into(), false, true).unwrap();
+        let d = session.add_track("d".into(), "Dave".into(), false, true).unwrap();
+        assert_ne!(a, c);
+        assert_eq!(c, d);
+        assert_eq!(session.add_track("c".into(), "Carol".into(), false, true).unwrap(), c);
+        write_batch(&session.tracks, &entry(c as u32, 0, 1), 10).unwrap();
+
+        let summary = session.finish();
+        assert!(summary.errors.is_empty(), "{:?}", summary.errors);
+        assert_eq!(summary.tracks.len(), 2);
+        assert_eq!(summary.tracks[1].mixed, ["Carol", "Dave"]);
+        assert!(summary.tracks[1].path.ends_with("02 其他成員（混音）.wav"));
+        let manifest: serde_json::Value = serde_json::from_slice(&fs::read(dir.join("recording.json")).unwrap()).unwrap();
+        assert!(manifest["tracks"][1]["peer_id"].is_null());
+        assert_eq!(manifest["tracks"][1]["mixed"][1]["display_name"], "Dave");
+        assert!(manifest["tracks"][0].get("mixed").is_none());
         fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -13,6 +13,7 @@ import VoiceBars from "@/features/room/VoiceBars.vue";
 import { useAudioLevels } from "@/features/room/useAudioLevels";
 import { useWebRtcMesh } from "@/features/room/useWebRtcMesh";
 import { useMeetingRecorder, type RecordedParticipant } from "@/features/recorder/useMeetingRecorder";
+import { maxSeparateTracks, SEPARATE_TRACK_CHOICES } from "@/features/recorder/recordingPrefs";
 import MIcon from "@/shared/MIcon.vue";
 import BrandMark from "@/shared/BrandMark.vue";
 import SwitchTrack from "@/shared/SwitchTrack.vue";
@@ -138,7 +139,15 @@ watch(meteredTracks, (tracks) => voice.sync(tracks), { immediate: true });
 
 // ---------------------------------------------------------------- recording (host only)
 
-const recorder = useMeetingRecorder((message) => showToast(`錄音發生錯誤：${message}`, "error"));
+const recorder = useMeetingRecorder({
+  onError: (message) => showToast(`錄音發生錯誤：${message}`, "error"),
+  maxSeparate: () => maxSeparateTracks.value,
+  onOverload: () => {
+    const text = "錄音處理跟不上，之後才開始錄到的成員會合併成一個混音檔。";
+    showToast(text, "error");
+    pushMessage({ kind: "system", text, at: Date.now() });
+  },
+});
 const isRecording = computed(() => recorder.status.value === "recording" || recorder.status.value === "stopping");
 const recordingBusy = computed(() => recorder.status.value === "starting" || recorder.status.value === "stopping");
 const recordingElapsed = computed(() =>
@@ -149,6 +158,7 @@ const recordingHostId = ref<string | null>(null);
 const meetingRecorded = computed(() => isRecording.value || recordingHostId.value !== null);
 const hostPeerId = computed(() => peers.value.find((p) => p.role === "host")?.peer_id ?? null);
 const savedRecording = ref<RecordingSummary | null>(null);
+const savedMix = computed(() => savedRecording.value?.tracks.find((t) => t.mixed.length > 0) ?? null);
 /** Peers already told that this meeting is being recorded. */
 const toldRecording = new Set<string>();
 
@@ -770,7 +780,11 @@ async function leave() {
       <span
         v-if="meetingRecorded"
         class="flex shrink-0 items-center gap-1.5 rounded-md bg-coral/10 px-2 py-0.5 text-xs font-medium text-coral"
-        :title="isHost ? '正在錄製每位成員的麥克風，所有成員都看得到這個提示' : '主辦人正在錄製會議音訊'"
+        :title="
+          isHost
+            ? `正在錄製每位成員的麥克風，所有成員都看得到這個提示${recorder.mixedCount.value ? `；${recorder.mixedCount.value} 人合併在混音檔` : ''}`
+            : '主辦人正在錄製會議音訊'
+        "
       >
         <span class="h-1.5 w-1.5 animate-pulse rounded-full bg-coral" />
         錄音中
@@ -1106,7 +1120,8 @@ async function leave() {
                 <p class="font-medium">錄音已儲存</p>
                 <p class="mt-1 text-fg-muted">
                   <template v-if="savedRecording.tracks.length">
-                    {{ savedRecording.tracks.length }} 位成員各一個檔案 · {{ formatDuration(savedRecording.durationMs / 1000) }}
+                    {{ savedRecording.tracks.length - (savedMix ? 1 : 0) }} 位成員各一個檔案<template v-if="savedMix">，另 {{ savedMix.mixed.length }} 人合併在一個混音檔</template>
+                    · {{ formatDuration(savedRecording.durationMs / 1000) }}
                   </template>
                   <template v-else>錄音期間沒有人開麥克風，沒有錄到聲音。</template>
                 </p>
@@ -1243,6 +1258,18 @@ async function leave() {
               detail="持有邀請碼即可直接進入，無需手動核准"
               @toggle="toggleAutoAdmit(!autoAdmit)"
             />
+
+            <label v-if="isHost" class="flex items-start gap-3 rounded-xl border border-line px-3 py-3">
+              <span class="flex-1">
+                <span class="block font-medium">分開錄音的人數上限</span>
+                <span class="mt-0.5 block text-xs text-fg-muted">
+                  超過的人合併成一個混音檔，避免電腦負擔過重。之後才開始錄到的人適用。
+                </span>
+              </span>
+              <select v-model.number="maxSeparateTracks" class="field h-9 shrink-0 rounded-lg px-2 text-sm">
+                <option v-for="n in SEPARATE_TRACK_CHOICES" :key="n" :value="n">{{ n }} 人</option>
+              </select>
+            </label>
           </div>
 
           <!-- People -->

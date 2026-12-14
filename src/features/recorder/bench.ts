@@ -1,6 +1,7 @@
 /// <reference types="vite/client" />
 import { recorderApi, type RecordingSummary } from "@/shared/tauri";
 import { CHUNK_FRAMES, RECORDER_RATE } from "./useMeetingRecorder";
+import { ChunkUploader } from "./uploader";
 import workletUrl from "./pcm.worklet.js?url&no-inline";
 
 declare global {
@@ -28,8 +29,9 @@ async function session(context: AudioContext, label: string, format: "opus" | "w
 }
 
 /**
- * Pushes `n` synthetic tracks for `seconds` through the meeting recorder (Opus, voice gate) and
- * reports IPC latency and backlog. Files go to PRISMMEET_RECORDINGS_DIR when it is set.
+ * Pushes `n` synthetic tracks for `seconds` through the meeting recorder (Opus, voice gate, the
+ * same batched uploads) and reports per-call latency and how far Rust fell behind. Files go to
+ * PRISMMEET_RECORDINGS_DIR when it is set.
  */
 export async function recorderBench(n: number, seconds: number) {
   enabled();
@@ -48,14 +50,10 @@ export async function recorderBench(n: number, seconds: number) {
 
 async function run(n: number, seconds: number, chunksPerTrack: number) {
   const latencies: number[] = [];
-  const streams: { tail: Promise<void>; pending: number }[] = [];
   const captures: Promise<void>[] = [];
   let sent = 0;
-  let outstanding = 0;
-  let queued = 0;
-  let peakOutstanding = 0;
-  let peakQueued = 0;
-  let atCaptureEnd = 0;
+  let calls = 0;
+  let peakLagMs = 0;
   let summary: RecordingSummary | null = null;
   let firstError: string | null = null;
   const noteError = (error: unknown) => { firstError ??= String(error); };
@@ -65,6 +63,12 @@ async function run(n: number, seconds: number, chunksPerTrack: number) {
     await delay(seconds * 1000);
   } else {
     const context = new AudioContext({ sampleRate: RECORDER_RATE });
+    const uploader = new ChunkUploader(noteError, (ms, entries) => {
+      latencies.push(ms);
+      sent += entries;
+      calls++;
+    });
+    const lagTimer = setInterval(() => (peakLagMs = Math.max(peakLagMs, uploader.lagMs())), 100);
     let captureTimeout: ReturnType<typeof setTimeout> | undefined;
     try {
       const startFrame = await session(context, `bench ${n}x${seconds}s`, "opus");
@@ -73,8 +77,7 @@ async function run(n: number, seconds: number, chunksPerTrack: number) {
       muted.connect(context.destination);
 
       for (let i = 0; i < n; i++) {
-        const track = await recorderApi.addTrack(`bench-${i}`, `Track ${i + 1}`, false);
-        const stream = { tail: Promise.resolve(), pending: 0 };
+        const target = { index: await recorderApi.addTrack(`bench-${i}`, `Track ${i + 1}`, false), failed: false };
         const oscillator = context.createOscillator();
         oscillator.frequency.value = 210 + 17 * i;
         const worklet = new AudioWorkletNode(context, "recorder-pcm", {
@@ -83,34 +86,13 @@ async function run(n: number, seconds: number, chunksPerTrack: number) {
         captures.push(new Promise<void>((resolve, reject) => {
           worklet.onprocessorerror = () => reject(new Error(`AudioWorklet failed for track ${i}`));
           worklet.port.onmessage = ({ data }: MessageEvent<{ seq: number; pcm: ArrayBuffer } | { done: true }>) => {
-            if ("done" in data) {
-              resolve();
-              return;
-            }
-            const waits = stream.pending++ > 0;
-            if (waits) peakQueued = Math.max(peakQueued, ++queued);
-            peakOutstanding = Math.max(peakOutstanding, ++outstanding);
-            // Serialize each track's calls while allowing all tracks to send concurrently.
-            stream.tail = stream.tail.then(async () => {
-              if (waits) queued--;
-              const before = performance.now();
-              sent++;
-              try {
-                await recorderApi.push(track, data.seq, data.pcm);
-                latencies.push(performance.now() - before);
-              } catch (error) {
-                noteError(error);
-              } finally {
-                outstanding--;
-                stream.pending--;
-              }
-            });
+            if ("done" in data) resolve();
+            else uploader.add(target, data.seq, data.pcm);
           };
         }));
         oscillator.connect(worklet).connect(muted);
         oscillator.start(startFrame / RECORDER_RATE);
         oscillator.stop(startFrame / RECORDER_RATE + seconds);
-        streams.push(stream);
       }
 
       await Promise.race([
@@ -123,9 +105,9 @@ async function run(n: number, seconds: number, chunksPerTrack: number) {
       noteError(error);
     } finally {
       clearTimeout(captureTimeout);
-      atCaptureEnd = outstanding;
       await context.close();
-      await Promise.all(streams.map((stream) => stream.tail));
+      await uploader.close();
+      clearInterval(lagTimer);
       summary = await recorderApi.stop().catch((error: unknown) => {
         noteError(error);
         return null;
@@ -140,11 +122,11 @@ async function run(n: number, seconds: number, chunksPerTrack: number) {
   const expected = n * chunksPerTrack;
   const written = frames / 5;
   return {
-    expected, sent, written, drops: expected - written, firstError,
+    expected, sent, written, drops: expected - written, firstError, calls,
     gateKeptPct: frames ? (keptMs / (frames * 20)) * 100 : null,
     elapsedMs: performance.now() - started,
-    latencyMs: { p50: percentile(0.5), p95: percentile(0.95), p99: percentile(0.99), max: latencies.at(-1) ?? null },
-    backlog: { peakOutstanding, peakQueued, atCaptureEnd, afterDrain: outstanding },
+    callLatencyMs: { p50: percentile(0.5), p95: percentile(0.95), p99: percentile(0.99), max: latencies.at(-1) ?? null },
+    peakLagMs,
     dir: summary?.dir ?? null,
   };
 }
@@ -161,6 +143,7 @@ export async function recorderMic(seconds: number, deviceLabel = "") {
   if (running) throw new Error("Recorder bench already running");
   running = true;
   let mic: MediaStream | undefined;
+  let uploader: ChunkUploader | undefined;
   let recording = false;
   const context = new AudioContext({ sampleRate: RECORDER_RATE });
   try {
@@ -182,24 +165,22 @@ export async function recorderMic(seconds: number, deviceLabel = "") {
     recording = true;
     const track = await recorderApi.addTrack("mic", micTrack.label || "mic", true);
     const worklet = new AudioWorkletNode(context, "recorder-pcm", { processorOptions: { startFrame, chunks } });
-    let tail = Promise.resolve();
     let firstError: string | null = null;
+    const up = new ChunkUploader((error) => { firstError ??= String(error); });
+    uploader = up;
+    const target = { index: track, failed: false };
     const done = new Promise<void>((resolve, reject) => {
       worklet.onprocessorerror = () => reject(new Error("AudioWorklet failed"));
       worklet.port.onmessage = ({ data }: MessageEvent<{ seq: number; pcm: ArrayBuffer } | { done: true }>) => {
-        if ("done" in data) {
-          resolve();
-          return;
-        }
-        tail = tail.then(() => recorderApi.push(track, data.seq, data.pcm))
-          .catch((error: unknown) => { firstError ??= String(error); });
+        if ("done" in data) resolve();
+        else up.add(target, data.seq, data.pcm);
       };
     });
     const silent = context.createGain();
     silent.gain.value = 0;
     context.createMediaStreamSource(mic).connect(worklet).connect(silent).connect(context.destination);
     await done;
-    await tail;
+    await up.close();
     recording = false;
     const summary = await recorderApi.stop();
     if (firstError) throw new Error(firstError);
@@ -208,6 +189,7 @@ export async function recorderMic(seconds: number, deviceLabel = "") {
     return { device: micTrack.label, settings: micTrack.getSettings(), seconds: wav.frames / 50, path: wav.path };
   } finally {
     mic?.getTracks().forEach((t) => t.stop());
+    await uploader?.close();
     if (recording) await recorderApi.stop().catch(() => {});
     await context.close();
     running = false;

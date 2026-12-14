@@ -140,6 +140,7 @@ pub struct OggOpus<W: Write> {
     page_bytes: usize,
     /// The last packet, when libopus sent it as a one-byte DTX packet (a TOC with no frame data).
     dtx_toc: Option<u8>,
+    encoded: u64,
 }
 
 impl<W: Write> OggOpus<W> {
@@ -161,12 +162,22 @@ impl<W: Write> OggOpus<W> {
         tags.extend(vendor);
         tags.extend(0u32.to_le_bytes()); // No user comments.
         ogg.write_packet(tags, Self::SERIAL, PacketWriteEndInfo::EndPage, 0)?;
-        Ok(Self { encoder, ogg, pre_skip, frames: 0, page_frames: 0, page_bytes: 0, dtx_toc: None })
+        Ok(Self { encoder, ogg, pre_skip, frames: 0, page_frames: 0, page_bytes: 0, dtx_toc: None, encoded: 0 })
     }
 
     /// Encodes one frame and returns the Opus payload size in bytes.
+    ///
+    /// Digital silence while libopus is already in DTX would encode to the same one-byte packet,
+    /// so the encoder (about 75 µs a frame, silence or not) is skipped: encoding cost follows
+    /// how many people are speaking, not how many are recorded.
     pub fn write_frame(&mut self, samples: &Frame) -> Result<usize, Error> {
+        if let Some(toc) = self.dtx_toc
+            && samples.iter().all(|&s| s == 0)
+        {
+            return self.write_packet(vec![toc]);
+        }
         let packet = self.encoder.encode(samples)?;
+        self.encoded += 1;
         self.dtx_toc = (packet.len() == 1).then(|| packet[0]);
         self.write_packet(packet)
     }
@@ -180,6 +191,11 @@ impl<W: Write> OggOpus<W> {
             self.write_packet(vec![toc])?;
         }
         Ok(true)
+    }
+
+    /// Frames that ran the encoder (the rest were silence written as DTX packets).
+    pub fn encoded_frames(&self) -> u64 {
+        self.encoded
     }
 
     fn write_packet(&mut self, packet: Vec<u8>) -> Result<usize, Error> {

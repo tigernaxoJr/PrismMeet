@@ -111,9 +111,11 @@ impl<W: Write> TrackRecorder<W> {
         let mut left = frames;
         let mut pushed = 0;
         while left > 0 {
-            if pushed >= settle && self.ogg.write_dtx_frames(left)? {
+            if pushed >= settle
+                && let Some(bytes) = self.ogg.write_dtx_frames(left)?
+            {
                 self.stats.frames += left;
-                self.stats.payload_bytes += left;
+                self.stats.payload_bytes += bytes as u64;
                 return Ok(());
             }
             self.push(&ZERO)?;
@@ -129,6 +131,7 @@ impl<W: Write> TrackRecorder<W> {
             None => Vec::new(),
         };
         let tail = drained.into_iter().map(|out| self.encode(out)).collect::<Result<_, _>>()?;
+        self.stats.payload_bytes += self.ogg.flush_dtx()? as u64;
         self.stats.encoded_frames = self.ogg.encoded_frames();
         let writer = self.ogg.finish()?;
         Ok(Finished { stats: self.stats, tail, writer })
@@ -160,23 +163,54 @@ mod tests {
         (done.stats, done.writer)
     }
 
+    /// What a file holds when read back: audio packets (OpusHead, OpusTags and the encoder-delay
+    /// tail left out), the 20 ms frames they carry, and the pre-skip the final granule implies.
+    struct Timeline {
+        packets: u64,
+        frames: u64,
+        pre_skip: u64,
+    }
+
+    fn read_timeline(bytes: Vec<u8>) -> Timeline {
+        let mut reader = PacketReader::new(io::Cursor::new(bytes));
+        let (mut packets, mut frames) = (0, 0);
+        let mut last = None;
+        for _ in 0..2 {
+            reader.read_packet().unwrap().unwrap();
+        }
+        while let Some(packet) = reader.read_packet().unwrap() {
+            if packet.last_in_stream() {
+                last = Some(packet);
+                break;
+            }
+            // RFC 6716 §3.2: the TOC's last two bits say how many frames follow; code 3 counts
+            // them in the next byte. An Opus packet holds at most 120 ms.
+            let count = match packet.data[0] & 0b11 {
+                0 => 1,
+                1 | 2 => 2,
+                _ => u64::from(packet.data[1] & 0x3f),
+            };
+            assert!((1..=6).contains(&count), "{count} frames in one packet");
+            packets += 1;
+            frames += count;
+            if packet.last_in_page() {
+                assert_eq!(packet.absgp_page(), frames * 960, "page ends off the timeline");
+            }
+        }
+        let last = last.expect("no end of stream");
+        assert!(reader.read_packet().unwrap().is_none());
+        Timeline { packets, frames, pre_skip: last.absgp_page() - frames * 960 }
+    }
+
     #[test]
     fn ogg_timeline_matches_frames() {
         let frames = vec![[0; FRAME_SAMPLES]; 400];
         let (_, bytes) = encode(&frames, TrackConfig::default());
-        let mut reader = PacketReader::new(io::Cursor::new(bytes));
-        let mut packets = 0;
-        let mut last = None;
-        while let Some(packet) = reader.read_packet().unwrap() {
-            packets += 1;
-            last = Some(packet);
-        }
-        let last = last.unwrap();
-        assert!(last.last_in_stream());
-        // OpusHead + OpusTags + one packet per frame + the encoder-delay tail.
-        assert_eq!(packets, 2 + 400 + 1);
-        let pre_skip = last.absgp_page() - 400 * 960;
-        assert!(pre_skip > 0 && pre_skip < 960, "pre-skip {pre_skip}");
+        let timeline = read_timeline(bytes);
+        assert_eq!(timeline.frames, 400);
+        assert!(timeline.pre_skip > 0 && timeline.pre_skip < 960, "pre-skip {}", timeline.pre_skip);
+        // Past the few frames libopus needs to enter DTX, silence goes six frames to a packet.
+        assert!(timeline.packets < 400 / 6 + 20, "{} packets", timeline.packets);
     }
 
     #[test]
@@ -197,16 +231,25 @@ mod tests {
         let done = recorder.finish().unwrap();
         assert_eq!(done.stats.frames, 180_200);
         assert!(elapsed.as_secs_f64() < 2.0, "an hour of silence took {elapsed:?}");
+        let size = done.writer.len();
+        assert_eq!(done.stats.payload_bytes, payload_of(&done.writer));
 
-        let mut reader = PacketReader::new(io::Cursor::new(done.writer));
-        let (mut packets, mut last) = (0, None);
+        let timeline = read_timeline(done.writer);
+        assert_eq!(timeline.frames, 180_200);
+        assert!(timeline.pre_skip > 0 && timeline.pre_skip < 960, "pre-skip {}", timeline.pre_skip);
+        // 3 bytes per 120 ms (a 2-byte packet and its lacing byte) plus page headers: about
+        // 110 KB for the hour, against 380 KB at one packet per frame.
+        assert!(size < 130_000, "an hour of silence took {size} bytes");
+    }
+
+    /// Opus payload bytes in a file, OpusHead, OpusTags and the encoder-delay tail left out.
+    fn payload_of(bytes: &[u8]) -> u64 {
+        let mut reader = PacketReader::new(io::Cursor::new(bytes));
+        let mut sizes: Vec<u64> = Vec::new();
         while let Some(packet) = reader.read_packet().unwrap() {
-            packets += 1;
-            last = Some(packet);
+            sizes.push(packet.data.len() as u64);
         }
-        assert_eq!(packets, 2 + 180_200 + 1);
-        let pre_skip = last.unwrap().absgp_page() - 180_200 * 960;
-        assert!(pre_skip > 0 && pre_skip < 960, "pre-skip {pre_skip}");
+        sizes[2..sizes.len() - 1].iter().sum()
     }
 
     #[test]

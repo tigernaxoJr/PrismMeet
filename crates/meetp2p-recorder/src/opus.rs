@@ -25,6 +25,9 @@ const PAGE_MAX_FRAMES: u32 = 250;
 /// A page with real audio closes after 1 s, so a crash loses at most about a second of speech.
 const PAGE_MIN_FRAMES: u32 = 50;
 const PAGE_FLUSH_BYTES: usize = 1000;
+/// DTX frames go out six to a packet: the 120 ms most an Opus packet may hold (RFC 6716 §3.2.5).
+/// Each packet also costs a byte of Ogg lacing, so silence takes 3 bytes per 120 ms, not 12.
+const DTX_FRAMES_PER_PACKET: u32 = 6;
 
 #[repr(C)]
 struct OpusEncoder {
@@ -130,7 +133,8 @@ impl Drop for Encoder {
     }
 }
 
-/// Mono 16 kHz Opus in an Ogg container, one 20 ms packet per frame.
+/// Mono 16 kHz Opus in an Ogg container: one 20 ms packet per frame of sound, and up to six
+/// frames of DTX silence per packet.
 pub struct OggOpus<W: Write> {
     encoder: Encoder,
     ogg: PacketWriter<'static, W>,
@@ -140,6 +144,8 @@ pub struct OggOpus<W: Write> {
     page_bytes: usize,
     /// The last packet, when libopus sent it as a one-byte DTX packet (a TOC with no frame data).
     dtx_toc: Option<u8>,
+    /// DTX frames not written yet: they leave together as one packet.
+    dtx_pending: u32,
     encoded: u64,
 }
 
@@ -162,35 +168,53 @@ impl<W: Write> OggOpus<W> {
         tags.extend(vendor);
         tags.extend(0u32.to_le_bytes()); // No user comments.
         ogg.write_packet(tags, Self::SERIAL, PacketWriteEndInfo::EndPage, 0)?;
-        Ok(Self { encoder, ogg, pre_skip, frames: 0, page_frames: 0, page_bytes: 0, dtx_toc: None, encoded: 0 })
+        Ok(Self {
+            encoder,
+            ogg,
+            pre_skip,
+            frames: 0,
+            page_frames: 0,
+            page_bytes: 0,
+            dtx_toc: None,
+            dtx_pending: 0,
+            encoded: 0,
+        })
     }
 
-    /// Encodes one frame and returns the Opus payload size in bytes.
+    /// Encodes one frame and returns the Opus payload bytes written by this call. A DTX frame
+    /// waits to share a packet with the next ones, so it may write nothing now and more later.
     ///
     /// Digital silence while libopus is already in DTX would encode to the same one-byte packet,
     /// so the encoder (about 75 µs a frame, silence or not) is skipped: encoding cost follows
     /// how many people are speaking, not how many are recorded.
     pub fn write_frame(&mut self, samples: &Frame) -> Result<usize, Error> {
-        if let Some(toc) = self.dtx_toc
-            && samples.iter().all(|&s| s == 0)
-        {
-            return self.write_packet(vec![toc]);
+        if self.dtx_toc.is_some() && samples.iter().all(|&s| s == 0) {
+            return self.queue_dtx(1);
         }
         let packet = self.encoder.encode(samples)?;
         self.encoded += 1;
-        self.dtx_toc = (packet.len() == 1).then(|| packet[0]);
-        self.write_packet(packet)
+        if let [toc] = packet[..] {
+            // libopus's own DTX packet: a TOC with no frame data.
+            let mut bytes = 0;
+            if self.dtx_toc != Some(toc) {
+                bytes += self.flush_dtx()?;
+                self.dtx_toc = Some(toc);
+            }
+            return Ok(bytes + self.queue_dtx(1)?);
+        }
+        let bytes = self.flush_dtx()?;
+        self.dtx_toc = None;
+        Ok(bytes + self.write_packet(packet, 1)?)
     }
 
-    /// Once the encoder is sending DTX packets for digital silence, writes `frames` more of them
-    /// without running the encoder (about 75 µs a frame even on silence). Returns false, and
-    /// writes nothing, while the encoder is not in DTX.
-    pub fn write_dtx_frames(&mut self, frames: u64) -> Result<bool, Error> {
-        let Some(toc) = self.dtx_toc else { return Ok(false) };
-        for _ in 0..frames {
-            self.write_packet(vec![toc])?;
+    /// Once the encoder is sending DTX packets for digital silence, adds `frames` more of them
+    /// without running the encoder (about 75 µs a frame even on silence) and returns the payload
+    /// bytes written. Returns `None`, and writes nothing, while the encoder is not in DTX.
+    pub fn write_dtx_frames(&mut self, frames: u64) -> Result<Option<usize>, Error> {
+        if self.dtx_toc.is_none() {
+            return Ok(None);
         }
-        Ok(true)
+        self.queue_dtx(frames).map(Some)
     }
 
     /// Frames that ran the encoder (the rest were silence written as DTX packets).
@@ -198,9 +222,34 @@ impl<W: Write> OggOpus<W> {
         self.encoded
     }
 
-    fn write_packet(&mut self, packet: Vec<u8>) -> Result<usize, Error> {
+    fn queue_dtx(&mut self, frames: u64) -> Result<usize, Error> {
+        let mut bytes = 0;
+        let mut left = frames;
+        while left > 0 {
+            let take = left.min(u64::from(DTX_FRAMES_PER_PACKET - self.dtx_pending));
+            self.dtx_pending += take as u32;
+            left -= take;
+            if self.dtx_pending == DTX_FRAMES_PER_PACKET {
+                bytes += self.flush_dtx()?;
+            }
+        }
+        Ok(bytes)
+    }
+
+    /// Writes the waiting DTX frames as one packet and returns its payload bytes: libopus's own
+    /// one-byte packet for a single frame, or a code 3 packet of n zero-length frames (TOC, then
+    /// a CBR frame count) for more. Decoders treat a zero-length frame as DTX, exactly as they
+    /// treat the one-byte packet.
+    pub fn flush_dtx(&mut self) -> Result<usize, Error> {
+        let frames = std::mem::take(&mut self.dtx_pending);
+        let Some(toc) = self.dtx_toc.filter(|_| frames > 0) else { return Ok(0) };
+        let packet = if frames == 1 { vec![toc] } else { vec![toc | 0b11, frames as u8] };
+        self.write_packet(packet, frames)
+    }
+
+    fn write_packet(&mut self, packet: Vec<u8>, frames: u32) -> Result<usize, Error> {
         let bytes = packet.len();
-        self.page_frames += 1;
+        self.page_frames += frames;
         self.page_bytes += bytes;
         let end = if self.page_frames >= PAGE_MAX_FRAMES
             || (self.page_frames >= PAGE_MIN_FRAMES && self.page_bytes >= PAGE_FLUSH_BYTES)
@@ -211,15 +260,16 @@ impl<W: Write> OggOpus<W> {
         } else {
             PacketWriteEndInfo::NormalPacket
         };
-        let frame = self.frames + 1;
-        // During DTX libopus still returns a 1–2 byte packet. Keeping it keeps the file on a
-        // continuous 20 ms timeline, so every participant's file lines up from the start.
+        let frame = self.frames + u64::from(frames);
+        // Silence is written as DTX packets rather than left out, so the file stays on one
+        // continuous timeline and every participant's file lines up from the start.
         self.ogg.write_packet(packet, Self::SERIAL, end, frame * GRANULES_PER_FRAME)?;
         self.frames = frame;
         Ok(bytes)
     }
 
     pub fn finish(mut self) -> Result<W, Error> {
+        self.flush_dtx()?;
         // Drain the encoder delay and trim the rest of the padding on the EOS page.
         let tail = self.encoder.encode(&[0; FRAME_SAMPLES])?;
         let end = self.frames * GRANULES_PER_FRAME + u64::from(self.pre_skip);

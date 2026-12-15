@@ -65,6 +65,9 @@ pub struct RoomHost {
     shutdown: CancellationToken,
 }
 
+/// How long a new host waits for its home relay before making the ticket anyway.
+const ONLINE_WAIT: Duration = Duration::from_secs(10);
+
 impl RoomHost {
     pub async fn start(
         room_name: String,
@@ -137,9 +140,17 @@ impl RoomHost {
         emit_host_changed: bool,
     ) -> Result<(Arc<Self>, mpsc::UnboundedReceiver<RoomEvent>), P2pError> {
         let host_peer_id = endpoint.id().to_string();
+        // bind() returns before a home relay is picked. A ticket made then carries no relay, and
+        // a guest dialing it soon after finds no address for the host ("No addressing
+        // information available") until address lookup has caught up. A failover endpoint has
+        // long been online, so this returns at once there.
+        if tokio::time::timeout(ONLINE_WAIT, endpoint.online()).await.is_err() {
+            tracing::warn!("no home relay after {ONLINE_WAIT:?}; the ticket has direct addresses only");
+        }
         let addr = endpoint.addr();
         let relay_url = addr.relay_urls().next().map(|u| u.to_string());
-        let ticket = RoomTicket::with_epoch(room_name, host_peer_id.clone(), relay_url.clone(), epoch);
+        let ticket = RoomTicket::with_epoch(room_name, host_peer_id.clone(), relay_url.clone(), epoch)
+            .with_direct_addrs(addr.ip_addrs().map(|a| a.to_string()));
         let encoded_ticket = ticket.encode()?;
 
         let (events_tx, events_rx) = mpsc::unbounded_channel();

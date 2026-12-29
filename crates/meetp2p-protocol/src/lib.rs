@@ -41,6 +41,11 @@ pub struct RoomTicket {
     pub secret: String,
     #[serde(default)]
     pub epoch: u64,
+    /// The host's direct addresses (`ip:port`) when the ticket was made, so a guest on the same
+    /// machine or network can connect even before the relay or address lookup knows the host.
+    /// Tickets without it still decode, and older apps ignore it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub direct_addrs: Vec<String>,
 }
 
 impl RoomTicket {
@@ -66,7 +71,13 @@ impl RoomTicket {
             relay_url,
             secret: URL_SAFE_NO_PAD.encode(bytes),
             epoch,
+            direct_addrs: Vec::new(),
         }
+    }
+
+    pub fn with_direct_addrs(mut self, addrs: impl IntoIterator<Item = String>) -> Self {
+        self.direct_addrs = addrs.into_iter().collect();
+        self
     }
 
     pub fn encode(&self) -> Result<String, ProtocolError> {
@@ -254,6 +265,29 @@ mod tests {
         assert!(encoded.starts_with("mp2p_"));
         let decoded = RoomTicket::decode(&encoded).expect("decode");
         assert_eq!(ticket, decoded);
+    }
+
+    #[test]
+    fn ticket_carries_direct_addresses_and_reads_old_tickets() {
+        let ticket = RoomTicket::new("Design Review", "node-abc", None)
+            .with_direct_addrs(["192.168.1.20:51000".to_string(), "[fe80::1%12]:51000".to_string()]);
+        let decoded = RoomTicket::decode(&ticket.encode().unwrap()).unwrap();
+        assert_eq!(decoded.direct_addrs, ticket.direct_addrs);
+
+        // A ticket from before direct addresses: no such field at all.
+        let old = serde_json::json!({
+            "room_name": "Design Review",
+            "host_endpoint_id": "node-abc",
+            "relay_url": null,
+            "secret": "s",
+            "epoch": 0,
+        });
+        let raw = format!("mp2p_{}", URL_SAFE_NO_PAD.encode(serde_json::to_vec(&old).unwrap()));
+        assert!(RoomTicket::decode(&raw).unwrap().direct_addrs.is_empty());
+        // And a ticket with none leaves the field out, as before.
+        let bare = RoomTicket::new("Design Review", "node-abc", None).encode().unwrap();
+        let json = URL_SAFE_NO_PAD.decode(bare.strip_prefix("mp2p_").unwrap()).unwrap();
+        assert!(!String::from_utf8(json).unwrap().contains("direct_addrs"));
     }
 
     #[test]

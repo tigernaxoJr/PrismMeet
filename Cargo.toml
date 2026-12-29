@@ -6,6 +6,7 @@ members = [
     "crates/meetp2p-gateway",
     "crates/meetp2p-capture",
     "crates/meetp2p-native-share",
+    "crates/meetp2p-recorder",
     "src-tauri",
 ]
 
@@ -20,14 +21,17 @@ meetp2p-p2p = { path = "crates/meetp2p-p2p" }
 meetp2p-gateway = { path = "crates/meetp2p-gateway" }
 meetp2p-capture = { path = "crates/meetp2p-capture" }
 meetp2p-native-share = { path = "crates/meetp2p-native-share" }
+meetp2p-recorder = { path = "crates/meetp2p-recorder" }
 
 base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 iroh = "1"
 rand = "0.9"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
 rfd = "0.18"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.11"
 tauri = { version = "2", features = [] }
 tauri-build = { version = "2", features = [] }
 thiserror = "2"

@@ -1,0 +1,10 @@
+[package]
+name = "meetp2p-recorder"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[target.'cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))'.dependencies]
+libwebrtc = "=0.4.2"
+ogg = "0.9"
+thiserror.workspace = true

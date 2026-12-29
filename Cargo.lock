@@ -2950,14 +2950,17 @@ dependencies = [
 name = "meetp2p-desktop"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "meetp2p-capture",
  "meetp2p-gateway",
  "meetp2p-native-share",
  "meetp2p-p2p",
  "meetp2p-protocol",
+ "meetp2p-recorder",
  "rfd",
  "serde",
  "serde_json",
+ "sha2",
  "tauri",
  "tauri-build",
  "tokio",
@@ -3015,6 +3018,15 @@ dependencies = [
  "rand 0.9.5",
  "serde",
  "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "meetp2p-recorder"
+version = "0.1.0"
+dependencies = [
+ "libwebrtc",
+ "ogg",
  "thiserror 2.0.21",
 ]
 
@@ -3702,6 +3714,15 @@ dependencies = [
  "objc2-app-kit",
  "objc2-core-foundation",
  "objc2-foundation",
+]
+
+[[package]]
+name = "ogg"
+version = "0.9.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fdab8dcd8d4052eaacaf8fb07a3ccd9a6e26efadb42878a413c68fc4af1dee2b"
+dependencies = [
+ "byteorder",
 ]
 
 [[package]]

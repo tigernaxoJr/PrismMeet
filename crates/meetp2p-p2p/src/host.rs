@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -18,7 +18,7 @@ use tokio_util::sync::CancellationToken;
 use crate::guest::PromotionContext;
 use crate::{
     read_file_id, read_frame, receive_to_file, stream_local_file, write_file_id, write_frame,
-    P2pError, RoomEvent,
+    P2pError, Pace, RoomEvent,
 };
 
 struct FailoverAuth {
@@ -64,6 +64,9 @@ pub struct RoomHost {
     events_tx: mpsc::UnboundedSender<RoomEvent>,
     shutdown: CancellationToken,
 }
+
+/// How long a new host waits for its home relay before making the ticket anyway.
+const ONLINE_WAIT: Duration = Duration::from_secs(10);
 
 impl RoomHost {
     pub async fn start(
@@ -137,9 +140,17 @@ impl RoomHost {
         emit_host_changed: bool,
     ) -> Result<(Arc<Self>, mpsc::UnboundedReceiver<RoomEvent>), P2pError> {
         let host_peer_id = endpoint.id().to_string();
+        // bind() returns before a home relay is picked. A ticket made then carries no relay, and
+        // a guest dialing it soon after finds no address for the host ("No addressing
+        // information available") until address lookup has caught up. A failover endpoint has
+        // long been online, so this returns at once there.
+        if tokio::time::timeout(ONLINE_WAIT, endpoint.online()).await.is_err() {
+            tracing::warn!("no home relay after {ONLINE_WAIT:?}; the ticket has direct addresses only");
+        }
         let addr = endpoint.addr();
         let relay_url = addr.relay_urls().next().map(|u| u.to_string());
-        let ticket = RoomTicket::with_epoch(room_name, host_peer_id.clone(), relay_url.clone(), epoch);
+        let ticket = RoomTicket::with_epoch(room_name, host_peer_id.clone(), relay_url.clone(), epoch)
+            .with_direct_addrs(addr.ip_addrs().map(|a| a.to_string()));
         let encoded_ticket = ticket.encode()?;
 
         let (events_tx, events_rx) = mpsc::unbounded_channel();
@@ -343,6 +354,66 @@ impl RoomHost {
         .await;
 
         Ok(file_id)
+    }
+
+    /// The room's chat and shared files so far (chat keeps the latest `MAX_CHAT_HISTORY`).
+    pub async fn history(&self) -> (Vec<ChatRecord>, Vec<FileRecord>) {
+        let chats = self.chat_history.read().await.clone();
+        let files = self.file_history.read().await.clone();
+        (chats, files)
+    }
+
+    /// Copies an announced file to `dest` and waits until it is there, at the pace `pace` sets,
+    /// without the progress events of [`Self::download_file`]: the UI did not ask for this copy.
+    /// The bytes go to `<dest>.part` first, so a failed copy never leaves a truncated file under
+    /// the real name. The copy then seeds the file to later downloaders.
+    pub async fn save_file_copy(
+        self: &Arc<Self>,
+        file_id: &str,
+        total_bytes: u64,
+        dest: &Path,
+        pace: &Pace,
+        on_progress: impl FnMut(u64),
+    ) -> Result<(), P2pError> {
+        let source = self
+            .pick_available_source(file_id)
+            .await
+            .ok_or_else(|| P2pError::FileNotFound(file_id.to_string()))?;
+        let mut part = dest.as_os_str().to_owned();
+        part.push(".part");
+        let part = PathBuf::from(part);
+        let copied = match source {
+            SharedFileSource::Local(src) => tokio::fs::copy(&src, &part).await.map(|_| ()).map_err(P2pError::from),
+            SharedFileSource::Guest { owner_peer_id } => {
+                let conn = self
+                    .guests
+                    .read()
+                    .await
+                    .get(&owner_peer_id)
+                    .map(|g| g.conn.clone())
+                    .ok_or(P2pError::PeerNotFound(owner_peer_id))?;
+                match request_file(&conn, file_id).await {
+                    Ok(mut recv) => match receive_to_file(&mut recv, &part, Some(pace), on_progress).await {
+                        Ok(got) if got == total_bytes => Ok(()),
+                        Ok(got) => Err(P2pError::Io(std::io::Error::other(format!(
+                            "transfer ended at {got} of {total_bytes} bytes"
+                        )))),
+                        Err(err) => Err(err),
+                    },
+                    Err(err) => Err(err),
+                }
+            }
+        };
+        let finished = match copied {
+            Ok(()) => tokio::fs::rename(&part, dest).await.map_err(P2pError::from),
+            Err(err) => Err(err),
+        };
+        if let Err(err) = finished {
+            let _ = tokio::fs::remove_file(&part).await;
+            return Err(err);
+        }
+        self.add_file_source(file_id, SharedFileSource::Local(dest.to_path_buf())).await;
+        Ok(())
     }
 
     /// Download an announced file directly to disk via a dedicated QUIC stream.
@@ -844,20 +915,13 @@ pub(crate) async fn pull_file_over_conn(
     conn: &Connection,
     file_id: &str,
     total_bytes: u64,
-    dest_path: &PathBuf,
+    dest_path: &Path,
     events_tx: &mpsc::UnboundedSender<RoomEvent>,
 ) -> Result<(), P2pError> {
-    let (mut send, mut recv) = conn
-        .open_bi()
-        .await
-        .map_err(|e| P2pError::Iroh(e.to_string()))?;
-    send.write_u8(STREAM_KIND_FILE).await?;
-    write_file_id(&mut send, file_id).await?;
-    let _ = send.finish();
-
+    let mut recv = request_file(conn, file_id).await?;
     let fid = file_id.to_string();
     let tx = events_tx.clone();
-    let transferred = receive_to_file(&mut recv, dest_path, |bytes| {
+    let transferred = receive_to_file(&mut recv, dest_path, None, |bytes| {
         let _ = tx.send(RoomEvent::FileTransferProgress {
             file_id: fid.clone(),
             transferred_bytes: bytes,
@@ -878,6 +942,18 @@ pub(crate) async fn pull_file_over_conn(
         error: None,
     });
     Ok(())
+}
+
+/// Asks the peer behind `conn` for a file; its bytes arrive on the returned stream.
+async fn request_file(conn: &Connection, file_id: &str) -> Result<iroh::endpoint::RecvStream, P2pError> {
+    let (mut send, recv) = conn
+        .open_bi()
+        .await
+        .map_err(|e| P2pError::Iroh(e.to_string()))?;
+    send.write_u8(STREAM_KIND_FILE).await?;
+    write_file_id(&mut send, file_id).await?;
+    let _ = send.finish();
+    Ok(recv)
 }
 
 fn now_ms() -> u64 {

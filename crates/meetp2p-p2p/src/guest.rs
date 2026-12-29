@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -91,6 +92,7 @@ impl RoomGuest {
             &endpoint,
             &ticket.host_endpoint_id,
             ticket.relay_url.as_deref(),
+            &ticket.direct_addrs,
             &ticket.secret,
             &display_name,
             None,
@@ -438,6 +440,7 @@ impl RoomGuest {
                     &self.endpoint,
                     &candidate.peer_id,
                     candidate.relay_url.as_deref(),
+                    &[],
                     &prev_secret,
                     &self.display_name,
                     Some(next_epoch),
@@ -531,10 +534,12 @@ impl RoomGuest {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn dial_host(
     endpoint: &Endpoint,
     host_endpoint_id: &str,
     relay_url: Option<&str>,
+    direct_addrs: &[String],
     secret: &str,
     display_name: &str,
     failover_epoch: Option<u64>,
@@ -548,6 +553,9 @@ async fn dial_host(
         if let Ok(url) = RelayUrl::from_str(relay_str) {
             target = target.with_relay_url(url);
         }
+    }
+    for addr in direct_addrs.iter().filter_map(|a| a.parse::<SocketAddr>().ok()) {
+        target = target.with_ip_addr(addr);
     }
 
     let conn = endpoint

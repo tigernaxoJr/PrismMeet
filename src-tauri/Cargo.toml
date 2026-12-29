@@ -21,6 +21,7 @@ pipewire = ["meetp2p-capture/pipewire"]
 tauri-build.workspace = true
 
 [dependencies]
+chrono.workspace = true
 meetp2p-capture.workspace = true
 meetp2p-gateway.workspace = true
 meetp2p-native-share.workspace = true
@@ -29,7 +30,11 @@ meetp2p-protocol.workspace = true
 rfd.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 tauri.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+
+[target.'cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))'.dependencies]
+meetp2p-recorder.workspace = true

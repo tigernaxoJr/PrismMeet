@@ -100,6 +100,111 @@ export const roomApi = {
     listen<RoomEvent>("meetp2p://room-event", (e) => handler(e.payload)),
 };
 
+export interface RecordingTrack {
+  displayName: string;
+  /** The shared mixed track: who is in it (empty for a participant's own track). */
+  mixed: string[];
+  path: string;
+  frames: number;
+  /** Time the voice gate kept (speech plus its preroll and hangover). */
+  speechMs: number;
+  bytes: number;
+}
+
+export interface RecordingSummary {
+  dir: string;
+  durationMs: number;
+  tracks: RecordingTrack[];
+  /** Tracks that could not be finished cleanly. */
+  errors: string[];
+}
+
+export interface RecordingStart {
+  /** Local start time as the user reads it; names the folder. */
+  stamp: string;
+  roomName: string;
+  /** Wall-clock time of the timeline's first sample. */
+  startedAtMs: number;
+  /** `wav` stores lossless PCM, for tuning the voice gate. */
+  format?: "opus" | "wav";
+}
+
+/** Host-side meeting recording: one file per participant on one timeline (see features/recorder.rs). */
+export const recorderApi = {
+  /** Returns the recording folder. */
+  start: (options: RecordingStart) => invoke<string>("recorder_start", { options }),
+  /** `mixed` puts the participant in the shared mixed track instead of their own file. */
+  addTrack: (peerId: string, displayName: string, isSelf: boolean, mixed = false) =>
+    invoke<number>("recorder_add_track", { peerId, displayName, isSelf, mixed }),
+  /** Chunks of every track in one body; built by `ChunkUploader` (features/recorder/uploader.ts). */
+  push: (body: ArrayBuffer) => invoke<void>("recorder_push", body),
+  stop: () => invoke<RecordingSummary | null>("recorder_stop"),
+  reveal: () => invoke<void>("recorder_reveal"),
+};
+
+/** Where a shared file is in the host's archive. */
+export type ArchiveFileState =
+  | "queued"
+  | "copying"
+  | "saved"
+  | "too_large"
+  | "cancelled"
+  | "saving_off"
+  | "meeting_ended"
+  | "failed";
+
+export interface ArchiveFile {
+  fileId: string;
+  name: string;
+  sizeBytes: number;
+  from: string;
+  state: ArchiveFileState;
+  error: string | null;
+  transferred: number;
+}
+
+export interface ArchiveStatus {
+  /** The archive folder; every meeting gets a folder inside it. */
+  root: string;
+  /** This meeting's folder, once something was saved. */
+  dir: string | null;
+  /** What this meeting's folder is (or will be) called. */
+  folderName: string;
+  chat: boolean;
+  files: boolean;
+  /** File copies wait while the call is struggling. */
+  paused: boolean;
+  messages: number;
+  shared: ArchiveFile[];
+  /** The last thing that could not be written. */
+  problem: string | null;
+}
+
+export interface ArchiveOptions {
+  /** `null`: the default folder (Documents/PrismMeet). */
+  root: string | null;
+  roomName: string;
+  chat: boolean;
+  files: boolean;
+  /** Cap on file copies; `null`: none. */
+  rateMbps: number | null;
+  /** Larger files wait for the host to ask; `null`: no cap. */
+  maxMb: number | null;
+}
+
+/** Host only: where this meeting's chat, shared files and recordings are saved. */
+export const archiveApi = {
+  configure: (options: ArchiveOptions) => invoke<ArchiveStatus>("archive_configure", { options }),
+  /** Copies a skipped, cancelled or failed file now, past the size cap. */
+  fetch: (fileId: string) => invoke<void>("archive_fetch", { fileId }),
+  cancel: (fileId: string) => invoke<void>("archive_cancel", { fileId }),
+  setPaused: (paused: boolean) => invoke<void>("archive_set_paused", { paused }),
+  pickRoot: (current: string | null) => invoke<string | null>("archive_pick_root", { current }),
+  reveal: () => invoke<void>("archive_reveal"),
+  onStatus: (handler: (status: ArchiveStatus) => void): Promise<UnlistenFn> =>
+    listen<ArchiveStatus>("meetp2p://archive", (e) => handler(e.payload)),
+};
+
 export type RegisterResourceInput =
   | {
       kind: "private_ai";

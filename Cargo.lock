@@ -2934,7 +2934,7 @@ dependencies = [
 
 [[package]]
 name = "meetp2p-capture"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "pipewire",
  "serde",
@@ -2948,7 +2948,7 @@ dependencies = [
 
 [[package]]
 name = "meetp2p-desktop"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "chrono",
  "meetp2p-capture",
@@ -2970,7 +2970,7 @@ dependencies = [
 
 [[package]]
 name = "meetp2p-gateway"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "meetp2p-protocol",
  "reqwest 0.12.28",
@@ -2984,7 +2984,7 @@ dependencies = [
 
 [[package]]
 name = "meetp2p-native-share"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "libwebrtc",
  "meetp2p-capture",
@@ -2997,7 +2997,7 @@ dependencies = [
 
 [[package]]
 name = "meetp2p-p2p"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "iroh",
  "meetp2p-gateway",
@@ -3012,7 +3012,7 @@ dependencies = [
 
 [[package]]
 name = "meetp2p-protocol"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "base64 0.22.1",
  "rand 0.9.5",
@@ -3023,7 +3023,7 @@ dependencies = [
 
 [[package]]
 name = "meetp2p-recorder"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "libwebrtc",
  "ogg",
